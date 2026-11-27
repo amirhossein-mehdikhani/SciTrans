@@ -1,0 +1,132 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read app version and ensure release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(jq -r '.version' src-tauri/tauri.conf.json)
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" \
+              --target "${{ github.sha }}" \
+              --title "SciTrans ${TAG}" \
+              --notes "Cross-platform desktop installers for Windows (.msi/.exe), Linux (.AppImage/.deb), and macOS (.dmg)."
+          fi
+
+  publish-tauri:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: macos-latest
+            args: ''
+          - platform: windows-latest
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run unit tests and frontend build
+        run: npm test && npm run build
+
+      - name: Build and upload Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag }}
+          releaseName: 'SciTrans ${{ needs.prepare-release.outputs.tag }}'
+          releaseBody: 'Cross-platform desktop installers for Windows (.msi/.exe), Linux (.AppImage/.deb), and macOS (.dmg).'
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  prune-old-releases:
+    needs: publish-tauri
+    if: always() && (needs.publish-tauri.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep only the latest 3 releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OLD_RELEASES=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq 'sort_by(.created_at) | reverse | .[3:] | .[] | "\(.id)\t\(.tag_name)"')
+
+          if [ -z "${OLD_RELEASES}" ]; then
+            echo "3 or fewer releases exist; nothing to delete."
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r RELEASE_ID TAG_NAME; do
+            echo "Deleting old release ${TAG_NAME} (id=${RELEASE_ID})..."
+            gh api -X DELETE "repos/${{ github.repository }}/releases/${RELEASE_ID}"
+            if [ -n "${TAG_NAME}" ] && [ "${TAG_NAME}" != "null" ]; then
+              echo "Deleting old tag ${TAG_NAME}..."
+              gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/${TAG_NAME}" || true
+            fi
+          done <<< "${OLD_RELEASES}"

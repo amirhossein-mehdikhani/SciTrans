@@ -1,0 +1,283 @@
+@import '@fontsource/vazirmatn/400.css';
+@import '@fontsource/vazirmatn/500.css';
+@import '@fontsource/vazirmatn/600.css';
+@import '@fontsource/vazirmatn/700.css';
+@import 'katex/dist/katex.min.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme='light'] {
+  --bg-app: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1f5f9;
+  --bg-toolbar: #ffffff;
+  --bg-pdf-stage: #e2e8f0;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --border-color: #e2e8f0;
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.1);
+  --quote-bg: #f8fafc;
+  --code-bg: #f1f5f9;
+  --table-header-bg: #f1f5f9;
+  --table-stripe-bg: #f8fafc;
+}
+
+[data-theme='sepia'] {
+  --bg-app: #efe6d5;
+  --bg-surface: #f7f0e2;
+  --bg-elevated: #e8dcc6;
+  --bg-toolbar: #efe5d3;
+  --bg-pdf-stage: #dfd2bc;
+  --text-primary: #2d2318;
+  --text-secondary: #5c4b37;
+  --text-muted: #7a6650;
+  --border-color: #d8c9b0;
+  --accent: #9a5b13;
+  --accent-soft: rgba(154, 91, 19, 0.12);
+  --quote-bg: #efe6d4;
+  --code-bg: #ebe0cc;
+  --table-header-bg: #e8dcc6;
+  --table-stripe-bg: #f2ead9;
+}
+
+[data-theme='dark'] {
+  --bg-app: #0c0e14;
+  --bg-surface: #131620;
+  --bg-elevated: #1c202d;
+  --bg-toolbar: #161923;
+  --bg-pdf-stage: #090b10;
+  --text-primary: #e2e8f0;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --border-color: #262b3b;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --quote-bg: #181c28;
+  --code-bg: #0e1118;
+  --table-header-bg: #1c2130;
+  --table-stripe-bg: #161a26;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}
+
+/* Academic Persian RTL reader typography & BiDi isolation */
+.persian-reader {
+  font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+  line-height: 1.9;
+  direction: rtl;
+  text-align: justify;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.persian-reader h1,
+.persian-reader h2,
+.persian-reader h3,
+.persian-reader h4 {
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: right;
+  margin-top: 1.5em;
+  margin-bottom: 0.65em;
+  color: var(--text-primary);
+}
+
+.persian-reader h1 {
+  font-size: 1.55em;
+}
+.persian-reader h2 {
+  font-size: 1.3em;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 0.3em;
+}
+.persian-reader h3 {
+  font-size: 1.12em;
+}
+
+.persian-reader p {
+  margin-top: 0;
+  margin-bottom: 1.05em;
+}
+
+.persian-reader ul,
+.persian-reader ol {
+  margin-bottom: 1em;
+  padding-inline-start: 1.5em;
+}
+
+.persian-reader ul {
+  list-style-type: disc;
+}
+.persian-reader ol {
+  list-style-type: decimal;
+}
+
+.persian-reader li {
+  margin-bottom: 0.4em;
+}
+
+.persian-reader blockquote {
+  margin: 1.25em 0;
+  padding: 0.75em 1.1em;
+  border-inline-start: 3px solid var(--accent);
+  background-color: var(--quote-bg);
+  border-radius: 0.375rem;
+  color: var(--text-secondary);
+  font-size: 0.94em;
+}
+
+.persian-reader blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* Strict BiDi & Math Isolation */
+.persian-reader .katex,
+.persian-reader .katex-display {
+  direction: ltr !important;
+  unicode-bidi: isolate !important;
+  text-align: center;
+}
+
+.persian-reader .katex {
+  font-size: 1.04em;
+  padding-inline: 0.15em;
+}
+
+.persian-reader .katex-display {
+  margin: 0 !important;
+  padding: 0.75rem 0.75rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.math-display-container {
+  position: relative;
+  direction: ltr;
+  unicode-bidi: isolate;
+  margin: 1.1rem 0;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.math-display-container:hover {
+  border-color: var(--border-color);
+  background-color: var(--quote-bg);
+}
+
+.math-copy-btn {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  z-index: 5;
+}
+
+.math-display-container:hover .math-copy-btn,
+.math-copy-btn:focus-visible {
+  opacity: 1;
+}
+
+/* LTR code blocks & inline code */
+.persian-reader pre {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+  background-color: var(--code-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  padding: 0.9rem 1rem;
+  overflow-x: auto;
+  margin: 1.15em 0;
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.85em;
+  line-height: 1.55;
+}
+
+.persian-reader :not(pre) > code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.86em;
+  background-color: var(--code-bg);
+  padding: 0.12em 0.38em;
+  border-radius: 0.25rem;
+}
+
+/* Wide Scientific Tables */
+.table-scroll-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  margin: 1.25em 0;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  background-color: var(--bg-surface);
+}
+
+.persian-reader table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  line-height: 1.6;
+}
+
+.persian-reader th,
+.persian-reader td {
+  padding: 0.55rem 0.8rem;
+  border-bottom: 1px solid var(--border-color);
+  border-inline-end: 1px solid var(--border-color);
+}
+
+.persian-reader th:last-child,
+.persian-reader td:last-child {
+  border-inline-end: none;
+}
+
+.persian-reader tr:last-child td {
+  border-bottom: none;
+}
+
+.persian-reader thead th {
+  background-color: var(--table-header-bg);
+  font-weight: 600;
+  text-align: start;
+}
+
+.persian-reader tbody tr:nth-child(even) {
+  background-color: var(--table-stripe-bg);
+}
+
+/* Custom sleek scrollbars */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-muted) 35%, transparent);
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
