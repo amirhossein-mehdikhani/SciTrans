@@ -2,7 +2,7 @@
 
 **SciTrans** is a cross-platform desktop application (Windows, Linux, macOS) built with **Tauri v2**, **React**, **TypeScript**, and **Tailwind CSS** for translating scientific PDFs—including two-column academic papers (IEEE/ACM)—page-by-page into fluent academic prose while preserving LaTeX formulas, symbols, GFM tables, and code blocks.
 
-Download prebuilt installers for **Windows** (`.msi` / `.exe`), **Linux** (`.AppImage` / `.deb` / `.rpm`), and **macOS** (`.dmg`) from [GitHub Releases](https://github.com/amirhossein-mehdikhani/PDFT/releases).
+Download prebuilt installers for **Windows** (`.msi` / `.exe`), **Linux** (`.AppImage` / `.deb` / `.rpm`), and **macOS** (`.dmg`) from [GitHub Releases](https://github.com/amirhossein-mehdikhani/SciTrans/releases).
 
 ---
 
