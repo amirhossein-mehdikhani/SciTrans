@@ -1,6 +1,6 @@
 [package]
 name = "scitrans-persian"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-platform Scientific PDF Translator & Reader into Academic Persian"
 authors = ["SciTrans"]
 edition = "2021"
