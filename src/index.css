@@ -72,93 +72,112 @@ body,
   overflow: hidden;
   background-color: var(--bg-app);
   color: var(--text-primary);
-  font-family: Inter, system-ui, -apple-system, sans-serif;
+  font-family: Inter, 'Noto Sans', system-ui, -apple-system, sans-serif;
 }
 
-/* Academic Persian RTL reader typography & BiDi isolation */
-.persian-reader {
-  font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+/* Adaptive Academic Reader Typography (RTL & LTR) */
+.translated-reader {
   line-height: 1.9;
-  direction: rtl;
-  text-align: justify;
   color: var(--text-primary);
   word-break: break-word;
 }
 
-.persian-reader h1,
-.persian-reader h2,
-.persian-reader h3,
-.persian-reader h4 {
+.translated-reader.reader-rtl {
+  font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+  direction: rtl;
+  text-align: justify;
+}
+
+.translated-reader.reader-ltr {
+  font-family: Inter, 'Noto Sans', system-ui, -apple-system, sans-serif;
+  direction: ltr;
+  text-align: left;
+  line-height: 1.75;
+}
+
+.translated-reader h1,
+.translated-reader h2,
+.translated-reader h3,
+.translated-reader h4 {
   font-weight: 700;
   line-height: 1.5;
-  text-align: right;
+  text-align: start;
   margin-top: 1.5em;
   margin-bottom: 0.65em;
   color: var(--text-primary);
 }
 
-.persian-reader h1 {
+.translated-reader h1 {
   font-size: 1.55em;
 }
-.persian-reader h2 {
+.translated-reader h2 {
   font-size: 1.3em;
   border-bottom: 1px solid var(--border-color);
   padding-bottom: 0.3em;
 }
-.persian-reader h3 {
+.translated-reader h3 {
   font-size: 1.12em;
 }
 
-.persian-reader p {
+.translated-reader p {
   margin-top: 0;
   margin-bottom: 1.05em;
 }
 
-.persian-reader ul,
-.persian-reader ol {
+.translated-reader ul,
+.translated-reader ol {
   margin-bottom: 1em;
   padding-inline-start: 1.5em;
 }
 
-.persian-reader ul {
+.translated-reader ul {
   list-style-type: disc;
 }
-.persian-reader ol {
+.translated-reader ol {
   list-style-type: decimal;
 }
 
-.persian-reader li {
+.translated-reader li {
   margin-bottom: 0.4em;
 }
 
-.persian-reader blockquote {
+.translated-reader blockquote {
   margin: 1.25em 0;
   padding: 0.75em 1.1em;
-  border-inline-start: 3px solid var(--accent);
   background-color: var(--quote-bg);
   border-radius: 0.375rem;
   color: var(--text-secondary);
   font-size: 0.94em;
 }
 
-.persian-reader blockquote p:last-child {
+.translated-reader.reader-rtl blockquote {
+  border-right: 4px solid var(--accent);
+  border-left: none;
+}
+
+.translated-reader.reader-ltr blockquote {
+  border-left: 4px solid var(--accent);
+  border-right: none;
+}
+
+.translated-reader blockquote p:last-child {
   margin-bottom: 0;
 }
 
 /* Strict BiDi & Math Isolation */
-.persian-reader .katex,
-.persian-reader .katex-display {
+.translated-reader .katex,
+.translated-reader .katex-display {
   direction: ltr !important;
   unicode-bidi: isolate !important;
   text-align: center;
 }
 
-.persian-reader .katex {
+.translated-reader .katex {
   font-size: 1.04em;
   padding-inline: 0.15em;
 }
 
-.persian-reader .katex-display {
+.translated-reader .katex-display {
   margin: 0 !important;
   padding: 0.75rem 0.75rem;
   overflow-x: auto;
@@ -195,7 +214,7 @@ body,
 }
 
 /* LTR code blocks & inline code */
-.persian-reader pre {
+.translated-reader pre {
   direction: ltr;
   unicode-bidi: isolate;
   text-align: left;
@@ -210,7 +229,7 @@ body,
   line-height: 1.55;
 }
 
-.persian-reader :not(pre) > code {
+.translated-reader :not(pre) > code {
   direction: ltr;
   unicode-bidi: isolate;
   font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, monospace;
@@ -230,36 +249,36 @@ body,
   background-color: var(--bg-surface);
 }
 
-.persian-reader table {
+.translated-reader table {
   width: 100%;
   border-collapse: collapse;
   font-size: 0.9em;
   line-height: 1.6;
 }
 
-.persian-reader th,
-.persian-reader td {
+.translated-reader th,
+.translated-reader td {
   padding: 0.55rem 0.8rem;
   border-bottom: 1px solid var(--border-color);
   border-inline-end: 1px solid var(--border-color);
 }
 
-.persian-reader th:last-child,
-.persian-reader td:last-child {
+.translated-reader th:last-child,
+.translated-reader td:last-child {
   border-inline-end: none;
 }
 
-.persian-reader tr:last-child td {
+.translated-reader tr:last-child td {
   border-bottom: none;
 }
 
-.persian-reader thead th {
+.translated-reader thead th {
   background-color: var(--table-header-bg);
   font-weight: 600;
   text-align: start;
 }
 
-.persian-reader tbody tr:nth-child(even) {
+.translated-reader tbody tr:nth-child(even) {
   background-color: var(--table-stripe-bg);
 }
 

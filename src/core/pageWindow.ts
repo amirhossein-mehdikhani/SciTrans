@@ -1,6 +1,11 @@
 import type { TranslationCacheStore } from './cacheDb';
 import { isAbortError, ModelCascadeManager, type PagePayloadProvider } from './modelCascade';
-import type { PrefetchStatus, TranslationResult } from '../types';
+import type {
+  ApiKeyEntry,
+  PrefetchStatus,
+  TargetLanguageCode,
+  TranslationResult,
+} from '../types';
 
 export interface PageWindowDocumentContext {
   fileHash: string;
@@ -8,13 +13,18 @@ export interface PageWindowDocumentContext {
   getPayloadProvider: (pageNumber: number) => PagePayloadProvider;
 }
 
-export interface PageWindowCallbacks {
-  onCurrentPageLoading?: (pageNumber: number) => void;
-  onCurrentPageModelAttempt?: (pageNumber: number, modelId: string) => void;
-  onCurrentPageReady?: (result: TranslationResult) => void;
-  onCurrentPageError?: (pageNumber: number, error: Error) => void;
+export type InspectPageResult =
+  | { status: 'revealed'; result: TranslationResult }
+  | { status: 'awaiting_confirmation'; pageNumber: number; isPrefetched: boolean; isPrefetching: boolean };
+
+export interface ConfirmTranslateCallbacks {
+  onLoading?: (pageNumber: number) => void;
+  onModelAttempt?: (pageNumber: number, modelId: string, keyLabel: string) => void;
+  onReady?: (result: TranslationResult) => void;
+  onError?: (pageNumber: number, error: Error) => void;
   onPrefetchStatusChange?: (status: PrefetchStatus) => void;
-  onCachedPagesUpdated?: (cachedPages: number[]) => void;
+  onCurrentPagePrefetchReady?: (pageNumber: number) => void;
+  onRevealedPagesUpdated?: (revealedPages: number[]) => void;
 }
 
 interface InFlightEntry {
@@ -24,9 +34,12 @@ interface InFlightEntry {
 }
 
 /**
- * Coordinates 2-page sliding-window translation (`N` and `N+1`),
- * in-flight deduplication keyed by `${fileHash}:${pageNumber}`,
- * and instant cancellation of stale background pre-fetches on abrupt jumps.
+ * Coordinates the Explicit Confirmation Workflow + Hidden Background Pre-fetch:
+ * - Inspecting/navigating to page N checks SQLite without starting any API calls.
+ * - Unrevealed pages (`isRevealed === false`) stay hidden behind a confirmation prompt
+ *   even when pre-fetched in the background.
+ * - Clicking "Translate Page" on page N reveals/translates N (`isRevealed = true`)
+ *   and silently pre-fetches N+1 in the background with `isRevealed = false`.
  */
 export class PageWindowCoordinator {
   private readonly cascade: ModelCascadeManager;
@@ -34,6 +47,7 @@ export class PageWindowCoordinator {
   private readonly inFlight = new Map<string, InFlightEntry>();
   private activeDocument: PageWindowDocumentContext | null = null;
   private activePage = 1;
+  private activeLanguage: TargetLanguageCode = 'fa';
   private activeNavigationToken = 0;
 
   constructor(cascade: ModelCascadeManager, cache: TranslationCacheStore) {
@@ -41,8 +55,12 @@ export class PageWindowCoordinator {
     this.cache = cache;
   }
 
-  private keyFor(fileHash: string, pageNumber: number): string {
-    return `${fileHash}:${pageNumber}`;
+  private keyFor(
+    fileHash: string,
+    pageNumber: number,
+    targetLanguage: TargetLanguageCode
+  ): string {
+    return `${fileHash}:${pageNumber}:${targetLanguage}`;
   }
 
   public setDocument(doc: PageWindowDocumentContext | null): void {
@@ -59,14 +77,14 @@ export class PageWindowCoordinator {
     this.inFlight.clear();
   }
 
-  /**
-   * Aborts any background pre-fetch that is no longer relevant to `[pageNumber, pageNumber + 1]`
-   * or belongs to a different document.
-   */
-  private abortStalePrefetches(fileHash: string, targetPage: number): void {
+  private abortStalePrefetches(
+    fileHash: string,
+    targetPage: number,
+    targetLanguage: TargetLanguageCode
+  ): void {
     const keepKeys = new Set([
-      this.keyFor(fileHash, targetPage),
-      this.keyFor(fileHash, targetPage + 1),
+      this.keyFor(fileHash, targetPage, targetLanguage),
+      this.keyFor(fileHash, targetPage + 1, targetLanguage),
     ]);
 
     for (const [key, entry] of this.inFlight.entries()) {
@@ -78,65 +96,88 @@ export class PageWindowCoordinator {
   }
 
   /**
-   * Checks the persistent cache for a page without making any API calls.
+   * Checks cache state for page `N` without starting any API calls.
+   * Returns `'revealed'` only when `isRevealed === true`.
+   * Pre-fetched pages with `isRevealed === false` stay hidden behind confirmation.
    */
-  public async peekCachedPage(
-    fileHash: string,
-    pageNumber: number
-  ): Promise<TranslationResult | null> {
-    const cached = await this.cache.getPage(fileHash, pageNumber);
-    if (!cached) {
-      return null;
-    }
-    return {
-      ...cached,
-      fromCache: true,
-    };
-  }
-
-  /**
-   * Navigates to `pageNumber`:
-   * 1. Checks persistent cache first (zero API calls if cached).
-   * 2. Aborts stale pre-fetches from previous page windows.
-   * 3. Joins an existing in-flight Promise if `pageNumber` is already translating (deduplication),
-   *    or starts translation for `pageNumber` immediately with high priority.
-   * 4. Automatically pre-fetches `pageNumber + 1` in the background if uncached and within bounds.
-   */
-  public async openPage(options: {
-    pageNumber: number;
-    apiKey: string;
-    autoTranslate: boolean;
-    forceRerun?: boolean;
-    callbacks?: PageWindowCallbacks;
-  }): Promise<TranslationResult | null> {
+  public async inspectPage(
+    pageNumber: number,
+    targetLanguage: TargetLanguageCode
+  ): Promise<InspectPageResult | null> {
     const doc = this.activeDocument;
-    if (!doc) {
-      return null;
-    }
-
-    const { pageNumber, apiKey, autoTranslate, forceRerun = false, callbacks } = options;
-    if (pageNumber < 1 || pageNumber > doc.totalPages) {
+    if (!doc || pageNumber < 1 || pageNumber > doc.totalPages) {
       return null;
     }
 
     this.activePage = pageNumber;
-    const navToken = ++this.activeNavigationToken;
-    this.abortStalePrefetches(doc.fileHash, pageNumber);
+    this.activeLanguage = targetLanguage;
+    this.activeNavigationToken += 1;
+    this.abortStalePrefetches(doc.fileHash, pageNumber, targetLanguage);
 
-    // 1. Always check persistent cache first unless user explicitly clicked Re-run.
+    const cached = await this.cache.getPage(doc.fileHash, pageNumber, targetLanguage);
+    if (cached && cached.isRevealed) {
+      return {
+        status: 'revealed',
+        result: { ...cached, fromCache: true },
+      };
+    }
+
+    const inFlightKey = this.keyFor(doc.fileHash, pageNumber, targetLanguage);
+    return {
+      status: 'awaiting_confirmation',
+      pageNumber,
+      isPrefetched: Boolean(cached),
+      isPrefetching: this.inFlight.has(inFlightKey),
+    };
+  }
+
+  /**
+   * Triggered when the user explicitly clicks "Translate Page" (or "Re-run") on page `N`:
+   * 1. Reveals cached page `N` instantaneously if pre-fetched, attaches to in-flight promise, or fetches with high priority.
+   * 2. Immediately starts silent background pre-fetch for `N + 1` (`isRevealed = false`).
+   */
+  public async confirmAndTranslatePage(options: {
+    pageNumber: number;
+    targetLanguage: TargetLanguageCode;
+    apiKeys: ApiKeyEntry[];
+    forceRerun?: boolean;
+    callbacks?: ConfirmTranslateCallbacks;
+  }): Promise<TranslationResult | null> {
+    const doc = this.activeDocument;
+    if (!doc) return null;
+
+    const { pageNumber, targetLanguage, apiKeys, forceRerun = false, callbacks } = options;
+    if (pageNumber < 1 || pageNumber > doc.totalPages) return null;
+
+    this.activePage = pageNumber;
+    this.activeLanguage = targetLanguage;
+    const navToken = ++this.activeNavigationToken;
+    this.abortStalePrefetches(doc.fileHash, pageNumber, targetLanguage);
+
+    // 1. Check cache unless user clicked Re-run
     if (!forceRerun) {
-      const cached = await this.peekCachedPage(doc.fileHash, pageNumber);
-      if (navToken !== this.activeNavigationToken) {
-        return null;
-      }
+      const cached = await this.cache.getPage(doc.fileHash, pageNumber, targetLanguage);
+      if (navToken !== this.activeNavigationToken) return null;
+
       if (cached) {
-        callbacks?.onCurrentPageReady?.(cached);
-        this.scheduleNextPagePrefetch(doc, pageNumber + 1, apiKey, autoTranslate, navToken, callbacks);
-        return cached;
+        if (!cached.isRevealed) {
+          await this.cache.markRevealed(doc.fileHash, pageNumber, targetLanguage);
+        }
+        const revealedResult: TranslationResult = {
+          ...cached,
+          isRevealed: true,
+          fromCache: true,
+        };
+        callbacks?.onReady?.(revealedResult);
+        const revealedPages = await this.cache.getRevealedPageNumbers(doc.fileHash, targetLanguage);
+        callbacks?.onRevealedPagesUpdated?.(revealedPages);
+
+        // Immediately start silent background pre-fetch for N + 1
+        this.scheduleBackgroundPrefetch(doc, pageNumber + 1, targetLanguage, apiKeys, navToken, callbacks);
+        return revealedResult;
       }
     } else {
-      // If re-running, abort any existing in-flight task for this page.
-      const key = this.keyFor(doc.fileHash, pageNumber);
+      const key = this.keyFor(doc.fileHash, pageNumber, targetLanguage);
       const existing = this.inFlight.get(key);
       if (existing) {
         existing.controller.abort();
@@ -144,36 +185,44 @@ export class PageWindowCoordinator {
       }
     }
 
-    if (!autoTranslate && !forceRerun) {
-      callbacks?.onPrefetchStatusChange?.({ state: 'idle' });
-      return null;
-    }
-
-    if (!apiKey.trim()) {
-      callbacks?.onCurrentPageError?.(
+    const activeKeys = apiKeys.filter((k) => k.active && k.key.trim().length > 0);
+    if (activeKeys.length === 0) {
+      callbacks?.onError?.(
         pageNumber,
-        new Error('Google AI Studio API key is not configured. Open Settings to enter your key.')
+        new Error('No active Google AI Studio API keys configured. Open Settings to add or enable an API key.')
       );
       return null;
     }
 
-    // 2. Kick off foreground translation (or attach to existing in-flight Promise for this page).
-    callbacks?.onCurrentPageLoading?.(pageNumber);
-    const currentPromise = this.ensureTranslated(doc, pageNumber, apiKey, 'foreground', (modelId) => {
-      if (navToken === this.activeNavigationToken) {
-        callbacks?.onCurrentPageModelAttempt?.(pageNumber, modelId);
+    // 2. Start high-priority foreground translation (or attach to existing in-flight pre-fetch promise)
+    callbacks?.onLoading?.(pageNumber);
+    const currentPromise = this.ensureTranslated(
+      doc,
+      pageNumber,
+      targetLanguage,
+      apiKeys,
+      'foreground',
+      true,
+      (modelId, keyLabel) => {
+        if (navToken === this.activeNavigationToken) {
+          callbacks?.onModelAttempt?.(pageNumber, modelId, keyLabel);
+        }
       }
-    });
+    );
 
-    // 3. Once page N is being processed, immediately queue background pre-fetch for N+1.
-    this.scheduleNextPagePrefetch(doc, pageNumber + 1, apiKey, autoTranslate, navToken, callbacks);
+    // 3. Immediately schedule silent background pre-fetch for N + 1 (saved with isRevealed = false)
+    this.scheduleBackgroundPrefetch(doc, pageNumber + 1, targetLanguage, apiKeys, navToken, callbacks);
 
     try {
       const result = await currentPromise;
+      if (!result.isRevealed) {
+        await this.cache.markRevealed(doc.fileHash, pageNumber, targetLanguage);
+        result.isRevealed = true;
+      }
       if (navToken === this.activeNavigationToken) {
-        callbacks?.onCurrentPageReady?.(result);
-        const cachedPages = await this.cache.getCachedPageNumbers(doc.fileHash);
-        callbacks?.onCachedPagesUpdated?.(cachedPages);
+        callbacks?.onReady?.(result);
+        const revealedPages = await this.cache.getRevealedPageNumbers(doc.fileHash, targetLanguage);
+        callbacks?.onRevealedPagesUpdated?.(revealedPages);
       }
       return result;
     } catch (err) {
@@ -182,48 +231,73 @@ export class PageWindowCoordinator {
       }
       if (navToken === this.activeNavigationToken) {
         const error = err instanceof Error ? err : new Error(String(err));
-        callbacks?.onCurrentPageError?.(pageNumber, error);
+        callbacks?.onError?.(pageNumber, error);
       }
       return null;
     }
   }
 
-  private scheduleNextPagePrefetch(
+  private scheduleBackgroundPrefetch(
     doc: PageWindowDocumentContext,
     nextPage: number,
-    apiKey: string,
-    autoTranslate: boolean,
+    targetLanguage: TargetLanguageCode,
+    apiKeys: ApiKeyEntry[],
     navToken: number,
-    callbacks?: PageWindowCallbacks
+    callbacks?: ConfirmTranslateCallbacks
   ): void {
-    if (!autoTranslate || !apiKey.trim() || nextPage > doc.totalPages) {
+    const activeKeys = apiKeys.filter((k) => k.active && k.key.trim().length > 0);
+    if (activeKeys.length === 0 || nextPage > doc.totalPages) {
       callbacks?.onPrefetchStatusChange?.({ state: 'idle' });
       return;
     }
 
     void (async () => {
-      const cachedNext = await this.cache.getPage(doc.fileHash, nextPage);
-      if (navToken !== this.activeNavigationToken || this.activeDocument?.fileHash !== doc.fileHash) {
+      const cachedNext = await this.cache.getPage(doc.fileHash, nextPage, targetLanguage);
+      if (
+        this.activeDocument?.fileHash !== doc.fileHash ||
+        this.activeLanguage !== targetLanguage
+      ) {
         return;
       }
       if (cachedNext) {
-        callbacks?.onPrefetchStatusChange?.({ state: 'ready', pageNumber: nextPage });
+        if (navToken === this.activeNavigationToken) {
+          callbacks?.onPrefetchStatusChange?.({ state: 'ready', pageNumber: nextPage });
+        }
         return;
       }
 
-      callbacks?.onPrefetchStatusChange?.({ state: 'prefetching', pageNumber: nextPage });
+      if (navToken === this.activeNavigationToken) {
+        callbacks?.onPrefetchStatusChange?.({ state: 'prefetching', pageNumber: nextPage });
+      }
+
       try {
-        await this.ensureTranslated(doc, nextPage, apiKey, 'background');
-        if (navToken === this.activeNavigationToken && this.activeDocument?.fileHash === doc.fileHash) {
+        await this.ensureTranslated(
+          doc,
+          nextPage,
+          targetLanguage,
+          apiKeys,
+          'background',
+          false
+        );
+
+        if (
+          this.activeDocument?.fileHash !== doc.fileHash ||
+          this.activeLanguage !== targetLanguage
+        ) {
+          return;
+        }
+
+        if (this.activePage === nextPage) {
+          callbacks?.onCurrentPagePrefetchReady?.(nextPage);
+        }
+        if (navToken === this.activeNavigationToken) {
           callbacks?.onPrefetchStatusChange?.({ state: 'ready', pageNumber: nextPage });
-          const cachedPages = await this.cache.getCachedPageNumbers(doc.fileHash);
-          callbacks?.onCachedPagesUpdated?.(cachedPages);
         }
       } catch (err) {
         if (isAbortError(err)) {
           return;
         }
-        if (navToken === this.activeNavigationToken && this.activeDocument?.fileHash === doc.fileHash) {
+        if (navToken === this.activeNavigationToken) {
           const message = err instanceof Error ? err.message : String(err);
           callbacks?.onPrefetchStatusChange?.({ state: 'error', pageNumber: nextPage, message });
         }
@@ -231,18 +305,16 @@ export class PageWindowCoordinator {
     })();
   }
 
-  /**
-   * Deduplicates concurrent translation calls for the same `(fileHash, pageNumber)`
-   * and persists completed results into SQLite cache.
-   */
   public ensureTranslated(
     doc: PageWindowDocumentContext,
     pageNumber: number,
-    apiKey: string,
+    targetLanguage: TargetLanguageCode,
+    apiKeys: ApiKeyEntry[],
     priority: 'foreground' | 'background',
-    onModelAttempt?: (modelId: string) => void
+    revealOnSave: boolean,
+    onModelAttempt?: (modelId: string, keyLabel: string) => void
   ): Promise<TranslationResult> {
-    const key = this.keyFor(doc.fileHash, pageNumber);
+    const key = this.keyFor(doc.fileHash, pageNumber, targetLanguage);
     const existing = this.inFlight.get(key);
     if (existing) {
       if (priority === 'foreground') {
@@ -255,7 +327,8 @@ export class PageWindowCoordinator {
     const promise = (async (): Promise<TranslationResult> => {
       try {
         const { markdown, modelUsed } = await this.cascade.translatePage({
-          apiKey,
+          apiKeys,
+          targetLanguage,
           pageNumber,
           payloadProvider: doc.getPayloadProvider(pageNumber),
           signal: controller.signal,
@@ -265,8 +338,10 @@ export class PageWindowCoordinator {
         const record: TranslationResult = {
           fileHash: doc.fileHash,
           pageNumber,
+          targetLanguage,
           translatedMarkdown: markdown,
           modelUsed,
+          isRevealed: revealOnSave,
           createdAt: new Date().toISOString(),
           fromCache: false,
         };
@@ -274,8 +349,10 @@ export class PageWindowCoordinator {
         await this.cache.savePage({
           fileHash: record.fileHash,
           pageNumber: record.pageNumber,
+          targetLanguage: record.targetLanguage,
           translatedMarkdown: record.translatedMarkdown,
           modelUsed: record.modelUsed,
+          isRevealed: record.isRevealed,
           createdAt: record.createdAt,
         });
 

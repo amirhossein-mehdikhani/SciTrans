@@ -1,6 +1,13 @@
 import { GoogleGenAI } from '@google/genai';
-import type { ModelConfig, ModelRuntimeState } from '../types';
-import { SCIENTIFIC_TRANSLATION_SYSTEM_PROMPT } from './systemPrompt';
+import type {
+  ApiKeyEntry,
+  ApiKeyStatusSummary,
+  ModelConfig,
+  ModelKeyRuntimeState,
+  TargetLanguageCode,
+} from '../types';
+import { getTargetLanguageInfo } from './languages';
+import { buildSystemPrompt } from './systemPrompt';
 
 export const TRANSIENT_429_RETRY_DELAY_MS = 10_000;
 
@@ -26,19 +33,22 @@ export interface PagePayloadProvider {
 }
 
 export interface TranslatePageOptions {
-  apiKey: string;
+  apiKeys: ApiKeyEntry[];
+  targetLanguage: TargetLanguageCode;
   pageNumber: number;
   payloadProvider: PagePayloadProvider;
   signal?: AbortSignal;
-  onModelAttempt?: (modelId: string, attempt: number) => void;
+  onModelAttempt?: (modelId: string, keyLabel: string, attempt: number) => void;
 }
 
 export interface ModelCallRequest {
   apiKey: string;
+  keyId: string;
   model: ModelConfig;
   base64Data: string;
   mimeType: 'application/pdf' | 'image/png';
   pageNumber: number;
+  targetLanguage: TargetLanguageCode;
   systemPrompt: string;
   signal?: AbortSignal;
 }
@@ -86,16 +96,13 @@ export function getNextPacificMidnightMs(nowMs = Date.now()): number {
     }
   }
 
-  // Approximate the current wall-clock time in LA as a UTC timestamp, then find next day's 00:00:00.
   const hour = map.hour === 24 ? 0 : map.hour;
   const laNowAsUtc = Date.UTC(map.year, map.month - 1, map.day, hour, map.minute, map.second);
   const offsetMs = laNowAsUtc - nowMs;
 
-  // Target 00:00:00 of the next calendar day in LA.
   const nextMidnightWallAsUtc = Date.UTC(map.year, map.month - 1, map.day + 1, 0, 0, 0);
   let candidateMs = nextMidnightWallAsUtc - offsetMs;
 
-  // Refine once for DST boundary days where offset at midnight differs from offset at nowMs.
   const verifyParts = formatter.formatToParts(new Date(candidateMs));
   const vMap: Record<string, number> = {};
   for (const part of verifyParts) {
@@ -111,9 +118,6 @@ export function getNextPacificMidnightMs(nowMs = Date.now()): number {
   return candidateMs;
 }
 
-/**
- * Checks whether an error thrown by @google/genai represents an HTTP 429 rate-limit/quota error.
- */
 export function isRateLimit429Error(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
@@ -126,9 +130,6 @@ export function isRateLimit429Error(error: unknown): boolean {
   return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('TOO MANY REQUESTS');
 }
 
-/**
- * Checks whether an error represents an invalid/unauthorized API key (401/403).
- */
 export function isAuthenticationError(error: unknown): boolean {
   if (!error || typeof error !== 'object') {
     return false;
@@ -143,18 +144,14 @@ export function isAuthenticationError(error: unknown): boolean {
 
 export function isAbortError(error: unknown): boolean {
   return (
-    error instanceof DOMException && error.name === 'AbortError'
-  ) || (
-    typeof error === 'object' &&
-    error !== null &&
-    'name' in error &&
-    (error as { name: string }).name === 'AbortError'
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      (error as { name: string }).name === 'AbortError')
   );
 }
 
-/**
- * Abortable sleep utility.
- */
 export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
     return Promise.resolve();
@@ -189,14 +186,21 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-/**
- * Default invoker using the official @google/genai SDK.
- */
+export function cleanModelMarkdownOutput(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i);
+  if (match) {
+    return match[1].trim();
+  }
+  return trimmed;
+}
+
 export async function defaultGoogleGenAiInvoker(req: ModelCallRequest): Promise<string> {
   throwIfAborted(req.signal);
   const ai = new GoogleGenAI({ apiKey: req.apiKey });
+  const { promptName } = getTargetLanguageInfo(req.targetLanguage);
 
-  const userPrompt = `Translate page ${req.pageNumber} of the attached scientific document into academic Persian following all formatting rules.`;
+  const userPrompt = `Translate page ${req.pageNumber} of the attached scientific document into academic ${promptName} following all formatting and LaTeX rules.`;
 
   const isGemma = req.model.id.startsWith('gemma-');
   const contents = isGemma
@@ -238,18 +242,6 @@ export async function defaultGoogleGenAiInvoker(req: ModelCallRequest): Promise<
   return cleanModelMarkdownOutput(text);
 }
 
-/**
- * Strips accidental outer markdown fences if a model wraps the entire output in ```markdown ... ```.
- */
-export function cleanModelMarkdownOutput(raw: string): string {
-  const trimmed = raw.trim();
-  const match = trimmed.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i);
-  if (match) {
-    return match[1].trim();
-  }
-  return trimmed;
-}
-
 export interface ModelCascadeDependencies {
   invoker?: ModelInvoker;
   now?: () => number;
@@ -258,86 +250,183 @@ export interface ModelCascadeDependencies {
 }
 
 /**
- * Manages multi-model sequential fallback, per-model minimum request delays,
- * 429 transient retries, and daily Pacific-midnight quota exhaustion tracking.
+ * Manages model-first rotation across a pool of API keys:
+ * tries Model #1 across all active keys before falling back to Model #2 across all active keys,
+ * tracking RPM minDelayMs and Pacific-midnight RPD exhaustion per `(apiKeyId, modelId)` pair.
  */
 export class ModelCascadeManager {
   private readonly models: readonly ModelConfig[];
   private readonly invoker: ModelInvoker;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private readonly stateByModel = new Map<string, ModelRuntimeState>();
-  private readonly modelLocks = new Map<string, Promise<void>>();
+  private readonly stateByPair = new Map<string, ModelKeyRuntimeState>();
+  private readonly pairLocks = new Map<string, Promise<void>>();
 
   constructor(deps: ModelCascadeDependencies = {}) {
     this.models = deps.models ?? MODEL_CASCADE;
     this.invoker = deps.invoker ?? defaultGoogleGenAiInvoker;
     this.now = deps.now ?? (() => Date.now());
     this.sleep = deps.sleep ?? sleepWithAbort;
-
-    for (const model of this.models) {
-      this.stateByModel.set(model.id, {
-        id: model.id,
-        lastRequestTimestamp: 0,
-        exhaustedUntil: null,
-        consecutive429Count: 0,
-      });
-    }
   }
 
-  public getModelStates(): ModelRuntimeState[] {
+  private pairKey(keyId: string, modelId: string): string {
+    return `${keyId}:${modelId}`;
+  }
+
+  private getOrCreatePairState(keyId: string, modelId: string): ModelKeyRuntimeState {
+    const pk = this.pairKey(keyId, modelId);
+    let state = this.stateByPair.get(pk);
+    if (!state) {
+      state = {
+        keyId,
+        modelId,
+        lastRequestTimestamp: 0,
+        exhaustedUntil: null,
+        cooldownUntil: null,
+        consecutive429Count: 0,
+      };
+      this.stateByPair.set(pk, state);
+    }
+
     const currentNow = this.now();
-    return this.models.map((m) => {
-      const st = this.stateByModel.get(m.id)!;
-      const exhaustedUntil =
-        st.exhaustedUntil !== null && st.exhaustedUntil <= currentNow ? null : st.exhaustedUntil;
-      return { ...st, exhaustedUntil };
-    });
+    if (state.exhaustedUntil !== null && currentNow >= state.exhaustedUntil) {
+      state.exhaustedUntil = null;
+      state.consecutive429Count = 0;
+    }
+    if (state.cooldownUntil !== null && currentNow >= state.cooldownUntil) {
+      state.cooldownUntil = null;
+    }
+    return state;
+  }
+
+  public getAllPairStates(): ModelKeyRuntimeState[] {
+    const currentNow = this.now();
+    return Array.from(this.stateByPair.values()).map((st) => ({
+      ...st,
+      exhaustedUntil:
+        st.exhaustedUntil !== null && st.exhaustedUntil <= currentNow ? null : st.exhaustedUntil,
+      cooldownUntil:
+        st.cooldownUntil !== null && st.cooldownUntil <= currentNow ? null : st.cooldownUntil,
+    }));
+  }
+
+  public getKeyStatusSummary(entry: ApiKeyEntry): ApiKeyStatusSummary {
+    if (!entry.active) {
+      return {
+        keyId: entry.id,
+        status: 'inactive',
+        readyModelsCount: 0,
+        exhaustedModelsCount: 0,
+        cooldownRemainingMs: 0,
+      };
+    }
+
+    const currentNow = this.now();
+    let exhaustedModelsCount = 0;
+    let readyModelsCount = 0;
+    let firstAvailableCooldownMs = 0;
+    let checkedFirstNonExhausted = false;
+
+    for (const model of this.models) {
+      const st = this.getOrCreatePairState(entry.id, model.id);
+      if (st.exhaustedUntil !== null && st.exhaustedUntil > currentNow) {
+        exhaustedModelsCount += 1;
+        continue;
+      }
+
+      const rpmReadyAt =
+        st.lastRequestTimestamp > 0 ? st.lastRequestTimestamp + model.minDelayMs : 0;
+      const retryReadyAt = st.cooldownUntil ?? 0;
+      const readyAt = Math.max(rpmReadyAt, retryReadyAt);
+      const remaining = Math.max(0, readyAt - currentNow);
+
+      if (!checkedFirstNonExhausted) {
+        checkedFirstNonExhausted = true;
+        firstAvailableCooldownMs = remaining;
+      }
+
+      if (remaining === 0) {
+        readyModelsCount += 1;
+      }
+    }
+
+    if (exhaustedModelsCount === this.models.length) {
+      return {
+        keyId: entry.id,
+        status: 'exhausted',
+        readyModelsCount: 0,
+        exhaustedModelsCount,
+        cooldownRemainingMs: 0,
+      };
+    }
+
+    if (firstAvailableCooldownMs > 0) {
+      return {
+        keyId: entry.id,
+        status: 'cooldown',
+        readyModelsCount,
+        exhaustedModelsCount,
+        cooldownRemainingMs: firstAvailableCooldownMs,
+      };
+    }
+
+    return {
+      keyId: entry.id,
+      status: 'ready',
+      readyModelsCount,
+      exhaustedModelsCount,
+      cooldownRemainingMs: 0,
+    };
   }
 
   public resetQuotaState(): void {
-    for (const st of this.stateByModel.values()) {
+    for (const st of this.stateByPair.values()) {
       st.exhaustedUntil = null;
+      st.cooldownUntil = null;
       st.consecutive429Count = 0;
     }
   }
 
-  private isModelAvailable(modelId: string): boolean {
-    const st = this.stateByModel.get(modelId);
-    if (!st) return false;
-    if (st.exhaustedUntil === null) return true;
-    if (this.now() >= st.exhaustedUntil) {
-      st.exhaustedUntil = null;
-      st.consecutive429Count = 0;
-      return true;
-    }
-    return false;
+  private getRemainingDelayMs(keyId: string, model: ModelConfig): number {
+    const st = this.getOrCreatePairState(keyId, model.id);
+    const currentNow = this.now();
+    const rpmWait =
+      st.lastRequestTimestamp > 0
+        ? Math.max(0, st.lastRequestTimestamp + model.minDelayMs - currentNow)
+        : 0;
+    const retryWait = st.cooldownUntil !== null ? Math.max(0, st.cooldownUntil - currentNow) : 0;
+    return Math.max(rpmWait, retryWait);
   }
 
-  /**
-   * Serializes access per model so concurrent foreground/background calls
-   * strictly respect `minDelayMs` without racing on `lastRequestTimestamp`.
-   */
-  private async runWithModelLock<T>(
+  private isPairAvailable(keyId: string, modelId: string): boolean {
+    const st = this.getOrCreatePairState(keyId, modelId);
+    return st.exhaustedUntil === null;
+  }
+
+  private async runWithPairLock<T>(
+    keyId: string,
     model: ModelConfig,
     signal: AbortSignal | undefined,
-    fn: (state: ModelRuntimeState) => Promise<T>
+    fn: (state: ModelKeyRuntimeState) => Promise<T>
   ): Promise<T> {
-    const prev = this.modelLocks.get(model.id) ?? Promise.resolve();
+    const pk = this.pairKey(keyId, model.id);
+    const prev = this.pairLocks.get(pk) ?? Promise.resolve();
     let release!: () => void;
     const currentLock = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.modelLocks.set(model.id, prev.then(() => currentLock, () => currentLock));
+    this.pairLocks.set(pk, prev.then(() => currentLock, () => currentLock));
 
     try {
       await prev;
       throwIfAborted(signal);
-      const state = this.stateByModel.get(model.id)!;
+      const state = this.getOrCreatePairState(keyId, model.id);
       const elapsed = this.now() - state.lastRequestTimestamp;
       if (state.lastRequestTimestamp > 0 && elapsed < model.minDelayMs) {
         const waitMs = model.minDelayMs - elapsed;
+        state.cooldownUntil = this.now() + waitMs;
         await this.sleep(waitMs, signal);
+        state.cooldownUntil = null;
       }
       throwIfAborted(signal);
       state.lastRequestTimestamp = this.now();
@@ -348,17 +437,21 @@ export class ModelCascadeManager {
   }
 
   /**
-   * Translates a single page using the highest-priority available model in the cascade.
+   * Translates a page using model-first rotation across all active API keys.
    */
   public async translatePage(
     options: TranslatePageOptions
-  ): Promise<{ markdown: string; modelUsed: string }> {
-    const { apiKey, pageNumber, payloadProvider, signal, onModelAttempt } = options;
-    if (!apiKey.trim()) {
-      throw new AuthenticationError('Google AI Studio API key is missing. Add your key in Settings.');
+  ): Promise<{ markdown: string; modelUsed: string; keyLabel: string }> {
+    const { apiKeys, targetLanguage, pageNumber, payloadProvider, signal, onModelAttempt } = options;
+    const activeKeys = apiKeys.filter((k) => k.active && k.key.trim().length > 0);
+    if (activeKeys.length === 0) {
+      throw new AuthenticationError(
+        'No active Google AI Studio API keys configured. Open Settings to add or enable an API key.'
+      );
     }
 
     throwIfAborted(signal);
+    const systemPrompt = buildSystemPrompt(targetLanguage);
 
     let cachedPdfBase64: string | null = null;
     let cachedPngBase64: string | null = null;
@@ -379,89 +472,118 @@ export class ModelCascadeManager {
     };
 
     const failureDetails: string[] = [];
+    const invalidAuthKeyIds = new Set<string>();
 
+    // Model-first across all active API keys
     for (const model of this.models) {
       throwIfAborted(signal);
-      if (!this.isModelAvailable(model.id)) {
-        failureDetails.push(`${model.id}: skipped (daily quota exhausted until PT midnight)`);
+
+      const candidateKeys = activeKeys
+        .filter((k) => !invalidAuthKeyIds.has(k.id) && this.isPairAvailable(k.id, model.id))
+        .map((k, index) => ({
+          entry: k,
+          index,
+          waitMs: this.getRemainingDelayMs(k.id, model),
+        }))
+        .sort((a, b) => a.waitMs - b.waitMs || a.index - b.index)
+        .map((item) => item.entry);
+
+      if (candidateKeys.length === 0) {
+        failureDetails.push(`${model.id}: no available API keys (exhausted or unauthorized)`);
         continue;
       }
 
       const payload = await getPayloadForModel(model);
       throwIfAborted(signal);
 
-      // Up to 2 attempts on the same model if a single transient 429 occurs.
-      let attempt = 0;
-      let completedOrFallthrough = false;
-
-      while (!completedOrFallthrough && attempt < 2) {
-        attempt += 1;
+      for (const keyEntry of candidateKeys) {
         throwIfAborted(signal);
-        onModelAttempt?.(model.id, attempt);
 
-        try {
-          const markdown = await this.runWithModelLock(model, signal, async (state) => {
-            // Re-check exhaustion after waiting in lock queue.
-            if (state.exhaustedUntil !== null && this.now() < state.exhaustedUntil) {
-              throw new Error('MODEL_EXHAUSTED_WHILE_WAITING');
-            }
-            const result = await this.invoker({
-              apiKey,
-              model,
-              base64Data: payload.base64Data,
-              mimeType: payload.mimeType,
-              pageNumber,
-              systemPrompt: SCIENTIFIC_TRANSLATION_SYSTEM_PROMPT,
-              signal,
+        let attempt = 0;
+        let moveToNextKey = false;
+
+        while (!moveToNextKey && attempt < 2) {
+          attempt += 1;
+          throwIfAborted(signal);
+          onModelAttempt?.(model.id, keyEntry.label, attempt);
+
+          try {
+            const markdown = await this.runWithPairLock(keyEntry.id, model, signal, async (state) => {
+              if (state.exhaustedUntil !== null && this.now() < state.exhaustedUntil) {
+                throw new Error('PAIR_EXHAUSTED_WHILE_WAITING');
+              }
+              const result = await this.invoker({
+                apiKey: keyEntry.key,
+                keyId: keyEntry.id,
+                model,
+                base64Data: payload.base64Data,
+                mimeType: payload.mimeType,
+                pageNumber,
+                targetLanguage,
+                systemPrompt,
+                signal,
+              });
+              state.consecutive429Count = 0;
+              state.cooldownUntil = null;
+              return result;
             });
-            state.consecutive429Count = 0;
-            return result;
-          });
 
-          return { markdown, modelUsed: model.id };
-        } catch (error) {
-          if (isAbortError(error)) {
-            throw error;
-          }
-          if (isAuthenticationError(error)) {
-            throw new AuthenticationError(
-              'Google AI Studio API key is invalid or lacks permission. Please verify your key in Settings.'
-            );
-          }
-
-          if (error instanceof Error && error.message === 'MODEL_EXHAUSTED_WHILE_WAITING') {
-            completedOrFallthrough = true;
-            failureDetails.push(`${model.id}: exhausted while queued`);
-            break;
-          }
-
-          if (isRateLimit429Error(error)) {
-            const state = this.stateByModel.get(model.id)!;
-            state.consecutive429Count += 1;
-
-            if (state.consecutive429Count === 1 && attempt === 1) {
-              // First 429: transient RPM/TPM spike -> wait 10s and retry same model once.
-              await this.sleep(TRANSIENT_429_RETRY_DELAY_MS, signal);
-              continue;
+            return { markdown, modelUsed: model.id, keyLabel: keyEntry.label };
+          } catch (error) {
+            if (isAbortError(error)) {
+              throw error;
             }
 
-            // Second consecutive 429: daily RPD exhausted -> mark until next PT midnight and fall back.
-            state.exhaustedUntil = getNextPacificMidnightMs(this.now());
-            failureDetails.push(`${model.id}: 429 repeated (marked exhausted until PT midnight)`);
-            completedOrFallthrough = true;
-            break;
-          }
+            if (isAuthenticationError(error)) {
+              invalidAuthKeyIds.add(keyEntry.id);
+              failureDetails.push(`${model.id} [${keyEntry.label}]: invalid API key`);
+              moveToNextKey = true;
+              break;
+            }
 
-          // Non-429 model error (e.g., 404 model unavailable, 503 overloaded): log and fall back to next model.
-          const msg = error instanceof Error ? error.message : String(error);
-          failureDetails.push(`${model.id}: ${msg}`);
-          completedOrFallthrough = true;
+            if (error instanceof Error && error.message === 'PAIR_EXHAUSTED_WHILE_WAITING') {
+              failureDetails.push(`${model.id} [${keyEntry.label}]: exhausted while queued`);
+              moveToNextKey = true;
+              break;
+            }
+
+            if (isRateLimit429Error(error)) {
+              const state = this.getOrCreatePairState(keyEntry.id, model.id);
+              state.consecutive429Count += 1;
+
+              if (state.consecutive429Count === 1 && attempt === 1) {
+                state.cooldownUntil = this.now() + TRANSIENT_429_RETRY_DELAY_MS;
+                await this.sleep(TRANSIENT_429_RETRY_DELAY_MS, signal);
+                state.cooldownUntil = null;
+                continue;
+              }
+
+              // Second consecutive 429 on (apiKeyId, modelId): mark exhausted until PT midnight and try next key.
+              state.exhaustedUntil = getNextPacificMidnightMs(this.now());
+              state.cooldownUntil = null;
+              failureDetails.push(
+                `${model.id} [${keyEntry.label}]: 429 repeated (exhausted until PT midnight)`
+              );
+              moveToNextKey = true;
+              break;
+            }
+
+            const msg = error instanceof Error ? error.message : String(error);
+            failureDetails.push(`${model.id} [${keyEntry.label}]: ${msg}`);
+            moveToNextKey = true;
+          }
         }
+      }
+
+      if (invalidAuthKeyIds.size === activeKeys.length) {
+        throw new AuthenticationError(
+          'All active Google AI Studio API keys failed authentication. Please verify your keys in Settings.'
+        );
       }
     }
 
     throw new CascadeExhaustedError(
-      'All models in the translation cascade are currently exhausted or unavailable.',
+      'All models across all active API keys are currently exhausted or unavailable.',
       failureDetails
     );
   }

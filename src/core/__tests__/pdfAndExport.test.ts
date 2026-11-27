@@ -22,29 +22,50 @@ describe('extractSinglePagePdf', () => {
 });
 
 describe('buildPrintableHtmlDocument', () => {
-  it('renders RTL HTML with embedded KaTeX markup and all cached pages', () => {
-    const html = buildPrintableHtmlDocument('Attention_Is_All_You_Need.pdf', [
-      {
-        fileHash: 'abc',
-        pageNumber: 1,
-        translatedMarkdown: '# عنوان مقاله\n\nفرمول $\\alpha + \\beta = \\gamma$ است.',
-        modelUsed: 'gemini-4-hydrogen',
-        createdAt: '2026-01-01T00:00:00.000Z',
-      },
-      {
-        fileHash: 'abc',
-        pageNumber: 2,
-        translatedMarkdown: '$$E = mc^2$$',
-        modelUsed: 'gemini-3.8-flash',
-        createdAt: '2026-01-01T00:01:00.000Z',
-      },
-    ]);
+  it('renders RTL HTML with preprocessed KaTeX math for Persian', () => {
+    const html = buildPrintableHtmlDocument(
+      'Attention_Is_All_You_Need.pdf',
+      [
+        {
+          fileHash: 'abc',
+          pageNumber: 1,
+          targetLanguage: 'fa',
+          translatedMarkdown:
+            '# عنوان مقاله\n\n\\mathbf{v} = \\sum_{i=1}^k \\lambda_i \\mathbf{x}_i \\tag{۲.۶۵}',
+          modelUsed: 'gemini-4-hydrogen',
+          isRevealed: true,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      'fa'
+    );
 
-    expect(html).toContain('dir="rtl"');
-    expect(html).toContain('Attention_Is_All_You_Need');
+    expect(html).toContain('lang="fa" dir="rtl"');
+    expect(html).toContain('reader-rtl');
     expect(html).toContain('Translated by gemini-4-hydrogen');
-    expect(html).toContain('Translated by gemini-3.8-flash');
-    expect(html).toContain('class="katex"');
-    expect(html).toContain('Translated pages included: 2');
+    expect(html).toContain('class="katex-display"');
+    expect(html).toContain('(2.65)');
+  });
+
+  it('adapts to LTR layout for LTR target languages like German', () => {
+    const html = buildPrintableHtmlDocument(
+      'Paper.pdf',
+      [
+        {
+          fileHash: 'abc',
+          pageNumber: 1,
+          targetLanguage: 'de',
+          translatedMarkdown: '> **Abbildung 1:** $E = mc^2$',
+          modelUsed: 'gemini-4-hydrogen',
+          isRevealed: true,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      'de'
+    );
+
+    expect(html).toContain('lang="de" dir="ltr"');
+    expect(html).toContain('reader-ltr');
+    expect(html).toContain('Language: German');
   });
 });

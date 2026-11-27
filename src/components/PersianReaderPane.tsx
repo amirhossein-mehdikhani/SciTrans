@@ -8,38 +8,39 @@ import {
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
-import type { PageTranslationStatus, PrefetchStatus, TranslationResult } from '../types';
+import { getTargetLanguageInfo } from '../core/languages';
+import type { PageDisplayState, PrefetchStatus, TargetLanguageCode } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface PersianReaderPaneProps {
   hasDocument: boolean;
   pageNumber: number;
-  status: PageTranslationStatus;
-  activeAttemptModel: string | null;
-  result: TranslationResult | null;
-  errorMessage: string | null;
+  targetLanguage: TargetLanguageCode;
+  displayState: PageDisplayState;
   prefetchStatus: PrefetchStatus;
   fontSizePx: number;
-  hasApiKey: boolean;
+  hasActiveKeys: boolean;
+  onConfirmTranslate: () => void;
   onRerun: () => void;
-  onTranslateNow: () => void;
   onOpenSettings: () => void;
 }
 
 export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
   hasDocument,
   pageNumber,
-  status,
-  activeAttemptModel,
-  result,
-  errorMessage,
+  targetLanguage,
+  displayState,
   prefetchStatus,
   fontSizePx,
-  hasApiKey,
+  hasActiveKeys,
+  onConfirmTranslate,
   onRerun,
-  onTranslateNow,
   onOpenSettings,
 }) => {
+  const langInfo = getTargetLanguageInfo(targetLanguage);
+  const isTranslating = displayState.kind === 'translating';
+  const revealedResult = displayState.kind === 'revealed' ? displayState.result : null;
+
   return (
     <div
       className="flex flex-col h-full min-w-0 relative"
@@ -55,7 +56,7 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
         }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          {result ? (
+          {revealedResult ? (
             <>
               <span
                 className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium truncate"
@@ -65,9 +66,9 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
                 }}
               >
                 <Sparkles className="w-3 h-3 shrink-0" />
-                <span>Translated by {result.modelUsed}</span>
+                <span>Translated by {revealedResult.modelUsed}</span>
               </span>
-              {result.fromCache && (
+              {revealedResult.fromCache && (
                 <span
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border"
                   style={{
@@ -80,7 +81,7 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
                 </span>
               )}
             </>
-          ) : status === 'translating' ? (
+          ) : isTranslating ? (
             <span
               className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
               style={{
@@ -90,20 +91,20 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
             >
               <Loader2 className="w-3 h-3 animate-spin" />
               <span>
-                Translating page {pageNumber}
-                {activeAttemptModel ? ` with ${activeAttemptModel}` : ''}...
+                Translating Page {pageNumber}
+                {displayState.activeModel ? ` with ${displayState.activeModel}` : ''}...
               </span>
             </span>
           ) : (
-            <span className="font-medium">Persian Academic Reader</span>
+            <span className="font-medium">Translated Reader ({langInfo.label})</span>
           )}
         </div>
 
-        {hasDocument && (
+        {hasDocument && revealedResult && (
           <button
             type="button"
             onClick={onRerun}
-            disabled={status === 'translating'}
+            disabled={isTranslating}
             title="Force re-translation using highest available model"
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-45"
             style={{
@@ -111,15 +112,15 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
               color: 'var(--text-primary)',
             }}
           >
-            <RefreshCw className={`w-3 h-3 ${status === 'translating' ? 'animate-spin' : ''}`} />
+            <RefreshCw className="w-3 h-3" />
             <span>Re-run</span>
           </button>
         )}
       </div>
 
-      {/* Independent Scrollable Persian Reader Container */}
+      {/* Independent Scrollable Reader Container */}
       <div className="flex-1 overflow-y-auto custom-scrollbar px-6 py-8 pb-16">
-        {!hasDocument ? (
+        {!hasDocument || displayState.kind === 'empty' ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
             <div
               className="w-12 h-12 rounded-xl flex items-center justify-center mb-4"
@@ -127,54 +128,105 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
             >
               <Sparkles className="w-6 h-6" />
             </div>
-            <h2 className="text-lg font-semibold mb-2">Scientific Persian PDF Reader</h2>
+            <h2 className="text-lg font-semibold mb-2">Scientific PDF Translator & Reader</h2>
             <p className="text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
               Open any academic PDF—including two-column IEEE/ACM papers—to translate pages into
-              fluent Persian with preserved LaTeX formulas, GFM tables, and code blocks.
+              fluent academic prose with preserved LaTeX formulas, GFM tables, and code blocks.
             </p>
           </div>
-        ) : status === 'translating' && !result ? (
-          <div className="max-w-[72ch] mx-auto space-y-5 pt-4" dir="rtl">
+        ) : displayState.kind === 'awaiting_confirmation' ? (
+          <div
+            className="max-w-md mx-auto mt-16 p-6 rounded-xl border text-center space-y-4 shadow-sm"
+            style={{
+              borderColor: 'var(--border-color)',
+              backgroundColor: 'var(--bg-elevated)',
+            }}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-base font-semibold">
+                Translate Page {displayState.pageNumber}?
+              </h3>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                Target language: <span className="font-medium">{langInfo.label}</span>
+              </p>
+            </div>
+
+            {displayState.isPrefetched && (
+              <div>
+                <span
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>Pre-fetched & Ready</span>
+                </span>
+              </div>
+            )}
+
+            {!displayState.isPrefetched && displayState.isPrefetching && (
+              <div>
+                <span
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border"
+                  style={{
+                    borderColor: 'var(--border-color)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Pre-fetching in background...</span>
+                </span>
+              </div>
+            )}
+
+            <div className="pt-1 flex items-center justify-center gap-2">
+              {hasActiveKeys || displayState.isPrefetched ? (
+                <button
+                  type="button"
+                  onClick={onConfirmTranslate}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white transition-opacity hover:opacity-90"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Translate Page</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium text-white transition-opacity hover:opacity-90"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Configure API Keys</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : displayState.kind === 'translating' ? (
+          <div className="max-w-[72ch] mx-auto space-y-5 pt-4">
             <div className="flex items-center gap-2 text-sm" style={{ color: 'var(--accent)' }}>
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>
-                در حال ترجمه علمی صفحه {pageNumber}
-                {activeAttemptModel ? ` (${activeAttemptModel})` : ''}...
+                Translating Page {displayState.pageNumber} into {langInfo.promptName}
+                {displayState.activeModel ? ` (${displayState.activeModel})` : ''}...
               </span>
             </div>
             <div className="space-y-3 animate-pulse">
-              <div
-                className="h-6 rounded w-3/4"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-4 rounded w-full"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-4 rounded w-11/12"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-4 rounded w-5/6"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-16 rounded w-full my-4"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-4 rounded w-full"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
-              <div
-                className="h-4 rounded w-4/5"
-                style={{ backgroundColor: 'var(--bg-elevated)' }}
-              />
+              <div className="h-6 rounded w-3/4" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-4 rounded w-full" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-4 rounded w-11/12" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-4 rounded w-5/6" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-16 rounded w-full my-4" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-4 rounded w-full" style={{ backgroundColor: 'var(--bg-elevated)' }} />
+              <div className="h-4 rounded w-4/5" style={{ backgroundColor: 'var(--bg-elevated)' }} />
             </div>
           </div>
-        ) : status === 'error' ? (
-          <div className="max-w-lg mx-auto mt-12 p-5 rounded-xl border text-center space-y-3"
+        ) : displayState.kind === 'error' ? (
+          <div
+            className="max-w-lg mx-auto mt-12 p-5 rounded-xl border text-center space-y-3"
             style={{
               borderColor: 'var(--border-color)',
               backgroundColor: 'var(--bg-elevated)',
@@ -183,10 +235,10 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
             <AlertCircle className="w-7 h-7 text-rose-500 mx-auto" />
             <h3 className="text-sm font-semibold">Translation Could Not Complete</h3>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              {errorMessage || 'An unexpected error occurred while translating this page.'}
+              {displayState.message || 'An unexpected error occurred while translating this page.'}
             </p>
             <div className="flex items-center justify-center gap-2 pt-2">
-              {!hasApiKey && (
+              {!hasActiveKeys && (
                 <button
                   type="button"
                   onClick={onOpenSettings}
@@ -194,7 +246,7 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
                   style={{ backgroundColor: 'var(--accent)' }}
                 >
                   <KeyRound className="w-3.5 h-3.5" />
-                  <span>Configure API Key</span>
+                  <span>Manage API Keys</span>
                 </button>
               )}
               <button
@@ -207,56 +259,24 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
                 }}
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Retry Page {pageNumber}</span>
+                <span>Retry Page {displayState.pageNumber}</span>
               </button>
             </div>
           </div>
-        ) : result ? (
+        ) : (
           <article
-            dir="rtl"
-            className="persian-reader max-w-[72ch] mx-auto"
+            dir={langInfo.dir}
+            className={`translated-reader ${
+              langInfo.dir === 'rtl' ? 'reader-rtl' : 'reader-ltr'
+            } max-w-[72ch] mx-auto`}
             style={{ fontSize: `${fontSizePx}px` }}
           >
-            <MarkdownRenderer markdown={result.translatedMarkdown} interactive />
+            <MarkdownRenderer
+              markdown={displayState.result.translatedMarkdown}
+              interactive
+              scriptDirection={langInfo.dir}
+            />
           </article>
-        ) : (
-          <div
-            className="max-w-md mx-auto mt-16 p-6 rounded-xl border text-center space-y-3"
-            style={{
-              borderColor: 'var(--border-color)',
-              backgroundColor: 'var(--bg-elevated)',
-            }}
-          >
-            <p className="text-sm font-medium">Page {pageNumber} is not yet translated</p>
-            <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-              {hasApiKey
-                ? 'Auto-translate is paused. Translate this page on demand without processing other pages.'
-                : 'Add your Google AI Studio API key in Settings to begin translating pages.'}
-            </p>
-            <div className="pt-1 flex justify-center gap-2">
-              {!hasApiKey ? (
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium text-white"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>Open Settings</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onTranslateNow}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-medium text-white"
-                  style={{ backgroundColor: 'var(--accent)' }}
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Translate Page {pageNumber}</span>
-                </button>
-              )}
-            </div>
-          </div>
         )}
       </div>
 
@@ -285,7 +305,7 @@ export const PersianReaderPane: React.FC<PersianReaderPaneProps> = ({
             {prefetchStatus.state === 'ready' && (
               <>
                 <CheckCircle2 className="w-3 h-3" />
-                <span>Page {prefetchStatus.pageNumber} Ready ✓</span>
+                <span>Page {prefetchStatus.pageNumber} Pre-fetched ✓</span>
               </>
             )}
             {prefetchStatus.state === 'error' && (

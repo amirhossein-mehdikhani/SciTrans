@@ -1,8 +1,9 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import katexCss from 'katex/dist/katex.min.css?inline';
-import type { CachedTranslationRecord } from '../types';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
+import type { CachedTranslationRecord, TargetLanguageCode } from '../types';
+import { getTargetLanguageInfo } from './languages';
 
 function escapeHtml(text: string): string {
   return text
@@ -13,28 +14,33 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * Generates a standalone, print-ready RTL HTML document with embedded KaTeX CSS
- * containing all translated pages for the active PDF.
+ * Generates a standalone, print-ready HTML document with embedded KaTeX CSS
+ * and adaptive RTL/LTR layout for all revealed translated pages.
  */
 export function buildPrintableHtmlDocument(
   documentTitle: string,
-  pages: CachedTranslationRecord[]
+  pages: CachedTranslationRecord[],
+  targetLanguage: TargetLanguageCode = 'fa'
 ): string {
+  const langInfo = getTargetLanguageInfo(targetLanguage);
+  const isRtl = langInfo.dir === 'rtl';
+
   const renderedPagesHtml = pages
     .map((page) => {
       const bodyMarkup = renderToStaticMarkup(
         React.createElement(MarkdownRenderer, {
           markdown: page.translatedMarkdown,
           interactive: false,
+          scriptDirection: langInfo.dir,
         })
       );
       return `
-      <section class="page-section" dir="rtl">
+      <section class="page-section" dir="${langInfo.dir}">
         <header class="page-meta" dir="ltr">
-          <span>Page ${page.pageNumber}</span>
+          <span>Page ${page.pageNumber} (${escapeHtml(langInfo.promptName)})</span>
           <span>Translated by ${escapeHtml(page.modelUsed)}</span>
         </header>
-        <article class="persian-reader">
+        <article class="translated-reader ${isRtl ? 'reader-rtl' : 'reader-ltr'}">
           ${bodyMarkup}
         </article>
       </section>`;
@@ -44,14 +50,14 @@ export function buildPrintableHtmlDocument(
   const safeTitle = escapeHtml(documentTitle.replace(/\.pdf$/i, ''));
 
   return `<!doctype html>
-<html lang="fa" dir="rtl">
+<html lang="${escapeHtml(langInfo.code)}" dir="${langInfo.dir}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${safeTitle} — Persian Translation</title>
+  <title>${safeTitle} — ${escapeHtml(langInfo.promptName)} Translation</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Vazirmatn:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     ${katexCss}
 
@@ -68,7 +74,7 @@ export function buildPrintableHtmlDocument(
       padding: 2rem 1.25rem;
       background: #f8fafc;
       color: #0f172a;
-      font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+      font-family: ${isRtl ? "'Vazirmatn', Tahoma, Arial, sans-serif" : "'Inter', system-ui, -apple-system, sans-serif"};
     }
 
     .doc-container {
@@ -113,41 +119,60 @@ export function buildPrintableHtmlDocument(
       margin-bottom: 1.25rem;
     }
 
-    .persian-reader {
-      font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+    .translated-reader {
       font-size: 16.5px;
-      line-height: 1.9;
+      line-height: ${isRtl ? '1.9' : '1.75'};
+    }
+
+    .translated-reader.reader-rtl {
+      font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+      direction: rtl;
       text-align: justify;
     }
 
-    .persian-reader h1,
-    .persian-reader h2,
-    .persian-reader h3 {
-      text-align: right;
+    .translated-reader.reader-ltr {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      direction: ltr;
+      text-align: left;
+    }
+
+    .translated-reader h1,
+    .translated-reader h2,
+    .translated-reader h3 {
+      text-align: start;
       line-height: 1.5;
     }
 
-    .persian-reader .katex,
-    .persian-reader .katex-display {
+    .translated-reader .katex,
+    .translated-reader .katex-display {
       direction: ltr !important;
       unicode-bidi: isolate !important;
     }
 
-    .persian-reader .katex-display {
+    .translated-reader .katex-display {
       overflow-x: auto;
       padding: 0.6rem 0;
       margin: 1rem 0;
     }
 
-    .persian-reader blockquote {
+    .translated-reader blockquote {
       margin: 1.15rem 0;
       padding: 0.75rem 1rem;
-      border-inline-start: 3px solid #0284c7;
       background: #f8fafc;
       border-radius: 4px;
     }
 
-    .persian-reader pre {
+    .translated-reader.reader-rtl blockquote {
+      border-right: 4px solid #0284c7;
+      border-left: none;
+    }
+
+    .translated-reader.reader-ltr blockquote {
+      border-left: 4px solid #0284c7;
+      border-right: none;
+    }
+
+    .translated-reader pre {
       direction: ltr;
       unicode-bidi: isolate;
       text-align: left;
@@ -166,20 +191,21 @@ export function buildPrintableHtmlDocument(
       border-radius: 6px;
     }
 
-    .persian-reader table {
+    .translated-reader table {
       width: 100%;
       border-collapse: collapse;
       font-size: 0.9em;
     }
 
-    .persian-reader th,
-    .persian-reader td {
+    .translated-reader th,
+    .translated-reader td {
       padding: 0.5rem 0.75rem;
       border: 1px solid #e2e8f0;
     }
 
-    .persian-reader thead th {
+    .translated-reader thead th {
       background: #f1f5f9;
+      text-align: start;
     }
 
     @media print {
@@ -204,7 +230,7 @@ export function buildPrintableHtmlDocument(
   <main class="doc-container">
     <div class="doc-header" dir="auto">
       <h1>${safeTitle}</h1>
-      <p dir="ltr">Translated pages included: ${pages.length}</p>
+      <p dir="ltr">Language: ${escapeHtml(langInfo.promptName)} · Translated pages included: ${pages.length}</p>
     </div>
     ${renderedPagesHtml}
   </main>

@@ -20,9 +20,9 @@ import { loadSettings, saveSettings } from './core/settingsStorage';
 import { buildPrintableHtmlDocument } from './core/exportHtml';
 import type {
   AppSettings,
-  PageTranslationStatus,
+  PageDisplayState,
   PrefetchStatus,
-  TranslationResult,
+  TargetLanguageCode,
   ViewMode,
 } from './types';
 
@@ -48,12 +48,9 @@ export const App: React.FC = () => {
   const [totalPages, setTotalPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
 
-  const [pageStatus, setPageStatus] = useState<PageTranslationStatus>('idle');
-  const [activeAttemptModel, setActiveAttemptModel] = useState<string | null>(null);
-  const [currentResult, setCurrentResult] = useState<TranslationResult | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [displayState, setDisplayState] = useState<PageDisplayState>({ kind: 'empty' });
   const [prefetchStatus, setPrefetchStatus] = useState<PrefetchStatus>({ state: 'idle' });
-  const [cachedPages, setCachedPages] = useState<number[]>([]);
+  const [revealedPages, setRevealedPages] = useState<number[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
@@ -64,6 +61,11 @@ export const App: React.FC = () => {
   const coordinator = useMemo(
     () => new PageWindowCoordinator(cascadeManager, cacheStore),
     [cascadeManager, cacheStore]
+  );
+
+  const hasActiveKeys = useMemo(
+    () => settings.apiKeys.some((k) => k.active && k.key.trim().length > 0),
+    [settings.apiKeys]
   );
 
   // Apply theme attribute to document root
@@ -83,86 +85,94 @@ export const App: React.FC = () => {
     };
   }, [coordinator]);
 
-  const navigateToPage = useCallback(
-    async (
-      targetPage: number,
-      opts: { forceRerun?: boolean; overrideAutoTranslate?: boolean } = {}
-    ) => {
+  /**
+   * Inspects page `targetPage` for `targetLang` without starting any API call.
+   * Revealed pages load immediately; unrevealed or uncached pages show the confirmation card.
+   */
+  const inspectAndDisplayPage = useCallback(
+    async (targetPage: number, targetLang: TargetLanguageCode) => {
       if (!fileHash || targetPage < 1 || targetPage > totalPages) return;
 
       setCurrentPage(targetPage);
-      setErrorMessage(null);
-      setActiveAttemptModel(null);
+      setPrefetchStatus({ state: 'idle' });
 
-      const autoTranslate =
-        opts.overrideAutoTranslate !== undefined
-          ? opts.overrideAutoTranslate
-          : settings.autoTranslate;
+      const inspection = await coordinator.inspectPage(targetPage, targetLang);
+      if (!inspection) return;
 
-      if (!opts.forceRerun) {
-        const peek = await coordinator.peekCachedPage(fileHash, targetPage);
-        if (peek) {
-          setCurrentResult(peek);
-          setPageStatus('ready');
-        } else {
-          setCurrentResult(null);
-          setPageStatus(autoTranslate && settings.apiKey.trim() ? 'translating' : 'idle');
-        }
+      if (inspection.status === 'revealed') {
+        setDisplayState({ kind: 'revealed', result: inspection.result });
       } else {
-        setPageStatus('translating');
+        setDisplayState({
+          kind: 'awaiting_confirmation',
+          pageNumber: inspection.pageNumber,
+          isPrefetched: inspection.isPrefetched,
+          isPrefetching: inspection.isPrefetching,
+        });
       }
+    },
+    [coordinator, fileHash, totalPages]
+  );
 
-      await coordinator.openPage({
-        pageNumber: targetPage,
-        apiKey: settings.apiKey,
-        autoTranslate,
-        forceRerun: opts.forceRerun,
+  const triggerTranslateCurrentPage = useCallback(
+    async (pageNumber: number, forceRerun = false) => {
+      if (!fileHash || pageNumber < 1 || pageNumber > totalPages) return;
+
+      await coordinator.confirmAndTranslatePage({
+        pageNumber,
+        targetLanguage: settings.targetLanguage,
+        apiKeys: settings.apiKeys,
+        forceRerun,
         callbacks: {
-          onCurrentPageLoading: () => {
-            setPageStatus('translating');
-            setErrorMessage(null);
+          onLoading: (p) => {
+            setDisplayState({ kind: 'translating', pageNumber: p, activeModel: null });
           },
-          onCurrentPageModelAttempt: (_page, modelId) => {
-            setActiveAttemptModel(modelId);
+          onModelAttempt: (p, modelId, keyLabel) => {
+            setDisplayState({
+              kind: 'translating',
+              pageNumber: p,
+              activeModel: `${modelId} · ${keyLabel}`,
+            });
           },
-          onCurrentPageReady: (result) => {
-            setCurrentResult(result);
-            setPageStatus('ready');
-            setErrorMessage(null);
-            setActiveAttemptModel(null);
+          onReady: (result) => {
+            setDisplayState({ kind: 'revealed', result });
           },
-          onCurrentPageError: (_page, err) => {
-            setPageStatus('error');
-            setErrorMessage(err.message);
-            setActiveAttemptModel(null);
+          onError: (p, err) => {
+            setDisplayState({ kind: 'error', pageNumber: p, message: err.message });
           },
           onPrefetchStatusChange: (status) => {
             setPrefetchStatus(status);
           },
-          onCachedPagesUpdated: (pages) => {
-            setCachedPages(pages);
+          onCurrentPagePrefetchReady: (p) => {
+            setDisplayState((prev) =>
+              prev.kind === 'awaiting_confirmation' && prev.pageNumber === p
+                ? { ...prev, isPrefetched: true, isPrefetching: false }
+                : prev
+            );
+          },
+          onRevealedPagesUpdated: (pages) => {
+            setRevealedPages(pages);
           },
         },
       });
     },
-    [coordinator, fileHash, settings.apiKey, settings.autoTranslate, totalPages]
+    [coordinator, fileHash, settings.apiKeys, settings.targetLanguage, totalPages]
   );
 
   const loadPdfFromBytes = useCallback(
     async (bytes: Uint8Array, title: string) => {
       coordinator.setDocument(null);
-      setPageStatus('checking_cache');
-      setCurrentResult(null);
-      setErrorMessage(null);
+      setDisplayState({ kind: 'empty' });
       setPrefetchStatus({ state: 'idle' });
-      setActiveAttemptModel(null);
 
       const [hash, loadedDoc] = await Promise.all([
         computeSha256(bytes),
         loadPdfDocument(bytes),
       ]);
 
-      const cachedPageList = await cacheStore.getCachedPageNumbers(hash);
+      const revealedPageList = await cacheStore.getRevealedPageNumbers(
+        hash,
+        settings.targetLanguage
+      );
 
       setPdfBytes(bytes);
       setPdfDoc(loadedDoc);
@@ -170,7 +180,7 @@ export const App: React.FC = () => {
       setDocumentTitle(title);
       setTotalPages(loadedDoc.numPages);
       setCurrentPage(1);
-      setCachedPages(cachedPageList);
+      setRevealedPages(revealedPageList);
 
       const getPayloadProvider = (pageNum: number): PagePayloadProvider => ({
         getPdfBase64: async () => {
@@ -189,17 +199,19 @@ export const App: React.FC = () => {
         getPayloadProvider,
       });
 
-      // Zero-cost open: check SQLite cache for page 1 without triggering API calls on file open.
-      const cachedPage1 = await coordinator.peekCachedPage(hash, 1);
-      if (cachedPage1) {
-        setCurrentResult(cachedPage1);
-        setPageStatus('ready');
+      const inspection = await coordinator.inspectPage(1, settings.targetLanguage);
+      if (inspection?.status === 'revealed') {
+        setDisplayState({ kind: 'revealed', result: inspection.result });
       } else {
-        setCurrentResult(null);
-        setPageStatus('idle');
+        setDisplayState({
+          kind: 'awaiting_confirmation',
+          pageNumber: 1,
+          isPrefetched: inspection?.status === 'awaiting_confirmation' ? inspection.isPrefetched : false,
+          isPrefetching: false,
+        });
       }
     },
-    [cacheStore, coordinator]
+    [cacheStore, coordinator, settings.targetLanguage]
   );
 
   const handleOpenPdf = useCallback(async () => {
@@ -213,14 +225,17 @@ export const App: React.FC = () => {
         const bytes = await readFile(selected);
         await loadPdfFromBytes(bytes, extractFileName(selected));
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-        setPageStatus('error');
+        setDisplayState({
+          kind: 'error',
+          pageNumber: currentPage,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
       return;
     }
 
     fileInputRef.current?.click();
-  }, [loadPdfFromBytes]);
+  }, [currentPage, loadPdfFromBytes]);
 
   const handleBrowserFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -242,16 +257,46 @@ export const App: React.FC = () => {
 
       if (e.key === 'ArrowLeft' && currentPage > 1) {
         e.preventDefault();
-        void navigateToPage(currentPage - 1);
+        void inspectAndDisplayPage(currentPage - 1, settings.targetLanguage);
       } else if (e.key === 'ArrowRight' && currentPage < totalPages) {
         e.preventDefault();
-        void navigateToPage(currentPage + 1);
+        void inspectAndDisplayPage(currentPage + 1, settings.targetLanguage);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentPage, navigateToPage, settingsOpen, totalPages]);
+  }, [currentPage, inspectAndDisplayPage, settings.targetLanguage, settingsOpen, totalPages]);
+
+  const handleLanguageChange = useCallback(
+    async (newLang: TargetLanguageCode) => {
+      const updated: AppSettings = { ...settings, targetLanguage: newLang };
+      setSettings(updated);
+      saveSettings(updated);
+
+      if (fileHash) {
+        const list = await cacheStore.getRevealedPageNumbers(fileHash, newLang);
+        setRevealedPages(list);
+        await inspectAndDisplayPage(currentPage, newLang);
+      }
+    },
+    [cacheStore, currentPage, fileHash, inspectAndDisplayPage, settings]
+  );
+
+  const handleSaveSettings = useCallback(
+    async (updated: AppSettings) => {
+      const langChanged = updated.targetLanguage !== settings.targetLanguage;
+      setSettings(updated);
+      saveSettings(updated);
+
+      if (langChanged && fileHash) {
+        const list = await cacheStore.getRevealedPageNumbers(fileHash, updated.targetLanguage);
+        setRevealedPages(list);
+        await inspectAndDisplayPage(currentPage, updated.targetLanguage);
+      }
+    },
+    [cacheStore, currentPage, fileHash, inspectAndDisplayPage, settings.targetLanguage]
+  );
 
   // Resizable split divider handlers
   const handleDividerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -274,18 +319,13 @@ export const App: React.FC = () => {
     e.currentTarget.releasePointerCapture(e.pointerId);
   };
 
-  const handleSaveSettings = (updated: AppSettings) => {
-    setSettings(updated);
-    saveSettings(updated);
-  };
-
   const handleExportHtml = useCallback(async () => {
     if (!fileHash || !documentTitle) return;
-    const pages = await cacheStore.getAllPages(fileHash);
+    const pages = await cacheStore.getRevealedPages(fileHash, settings.targetLanguage);
     if (pages.length === 0) return;
 
-    const html = buildPrintableHtmlDocument(documentTitle, pages);
-    const defaultFilename = `${documentTitle.replace(/\.pdf$/i, '')}-persian.html`;
+    const html = buildPrintableHtmlDocument(documentTitle, pages, settings.targetLanguage);
+    const defaultFilename = `${documentTitle.replace(/\.pdf$/i, '')}-${settings.targetLanguage}.html`;
 
     if (isTauriRuntime()) {
       const savePath = await saveDialog({
@@ -304,14 +344,14 @@ export const App: React.FC = () => {
     link.download = defaultFilename;
     link.click();
     URL.revokeObjectURL(url);
-  }, [cacheStore, documentTitle, fileHash]);
+  }, [cacheStore, documentTitle, fileHash, settings.targetLanguage]);
 
   const handlePrintPdf = useCallback(async () => {
     if (!fileHash || !documentTitle) return;
-    const pages = await cacheStore.getAllPages(fileHash);
+    const pages = await cacheStore.getRevealedPages(fileHash, settings.targetLanguage);
     if (pages.length === 0) return;
 
-    const html = buildPrintableHtmlDocument(documentTitle, pages);
+    const html = buildPrintableHtmlDocument(documentTitle, pages, settings.targetLanguage);
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
     iframe.style.right = '0';
@@ -340,9 +380,8 @@ export const App: React.FC = () => {
         }
       }, 1500);
     }, 350);
-  }, [cacheStore, documentTitle, fileHash]);
+  }, [cacheStore, documentTitle, fileHash, settings.targetLanguage]);
 
-  // Suppress unused variable warning for pdfBytes kept in state for lifecycle retention
   void pdfBytes;
 
   return (
@@ -360,10 +399,12 @@ export const App: React.FC = () => {
         currentPage={currentPage}
         totalPages={totalPages}
         viewMode={viewMode}
-        cachedCount={cachedPages.length}
+        targetLanguage={settings.targetLanguage}
+        revealedCount={revealedPages.length}
         onOpenPdf={() => void handleOpenPdf()}
-        onPageChange={(p) => void navigateToPage(p)}
+        onPageChange={(p) => void inspectAndDisplayPage(p, settings.targetLanguage)}
         onViewModeChange={setViewMode}
+        onTargetLanguageChange={(lang) => void handleLanguageChange(lang)}
         onExportHtml={() => void handleExportHtml()}
         onPrintPdf={() => void handlePrintPdf()}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -371,7 +412,7 @@ export const App: React.FC = () => {
 
       {/* Resizable Split-Pane Workspace */}
       <main ref={splitContainerRef} className="flex-1 flex min-h-0 overflow-hidden">
-        {viewMode !== 'persian' && (
+        {viewMode !== 'translated' && (
           <section
             className="h-full min-w-0 overflow-hidden"
             style={{
@@ -403,30 +444,19 @@ export const App: React.FC = () => {
           <section
             className="h-full min-w-0 overflow-hidden"
             style={{
-              width: viewMode === 'persian' ? '100%' : `${(1 - splitRatio) * 100}%`,
+              width: viewMode === 'translated' ? '100%' : `${(1 - splitRatio) * 100}%`,
             }}
           >
             <PersianReaderPane
               hasDocument={Boolean(pdfDoc)}
               pageNumber={currentPage}
-              status={pageStatus}
-              activeAttemptModel={activeAttemptModel}
-              result={currentResult}
-              errorMessage={errorMessage}
+              targetLanguage={settings.targetLanguage}
+              displayState={displayState}
               prefetchStatus={prefetchStatus}
               fontSizePx={settings.fontSizePx}
-              hasApiKey={Boolean(settings.apiKey.trim())}
-              onRerun={() =>
-                void navigateToPage(currentPage, {
-                  forceRerun: true,
-                  overrideAutoTranslate: true,
-                })
-              }
-              onTranslateNow={() =>
-                void navigateToPage(currentPage, {
-                  overrideAutoTranslate: true,
-                })
-              }
+              hasActiveKeys={hasActiveKeys}
+              onConfirmTranslate={() => void triggerTranslateCurrentPage(currentPage, false)}
+              onRerun={() => void triggerTranslateCurrentPage(currentPage, true)}
               onOpenSettings={() => setSettingsOpen(true)}
             />
           </section>
@@ -436,13 +466,10 @@ export const App: React.FC = () => {
       <SettingsModal
         isOpen={settingsOpen}
         settings={settings}
-        modelStates={cascadeManager.getModelStates()}
+        getKeyStatusSummary={(entry) => cascadeManager.getKeyStatusSummary(entry)}
         onClose={() => setSettingsOpen(false)}
-        onSave={handleSaveSettings}
-        onResetQuotas={() => {
-          cascadeManager.resetQuotaState();
-          setSettingsOpen(false);
-        }}
+        onSave={(updated) => void handleSaveSettings(updated)}
+        onResetQuotas={() => cascadeManager.resetQuotaState()}
       />
     </div>
   );

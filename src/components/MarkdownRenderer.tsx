@@ -1,16 +1,18 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
 import remarkGfm from 'remark-gfm';
 import rehypeKatex from 'rehype-katex';
 import { Check, Copy } from 'lucide-react';
+import { preprocessMathMarkdown } from '../core/mathPreprocessor';
 
 interface MarkdownRendererProps {
   markdown: string;
   interactive?: boolean;
+  scriptDirection?: 'rtl' | 'ltr';
 }
 
-const PERSIAN_ARABIC_REGEX = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
+const RTL_CHAR_REGEX = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0590-\u05FF]/;
 
 function extractNodeText(children: React.ReactNode): string {
   if (typeof children === 'string' || typeof children === 'number') {
@@ -28,7 +30,7 @@ function extractNodeText(children: React.ReactNode): string {
 function isLtrNumericOrSymbolicCell(children: React.ReactNode): boolean {
   const text = extractNodeText(children).trim();
   if (!text) return false;
-  return !PERSIAN_ARABIC_REGEX.test(text);
+  return !RTL_CHAR_REGEX.test(text);
 }
 
 const MathDisplayBlock: React.FC<{
@@ -51,7 +53,6 @@ const MathDisplayBlock: React.FC<{
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard API fallback
       const textarea = document.createElement('textarea');
       textarea.value = tex;
       document.body.appendChild(textarea);
@@ -98,11 +99,13 @@ const MathDisplayBlock: React.FC<{
 };
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
-  ({ markdown, interactive = true }) => {
+  ({ markdown, interactive = true, scriptDirection = 'rtl' }) => {
+    const processedMarkdown = useMemo(() => preprocessMathMarkdown(markdown), [markdown]);
+
     return (
       <ReactMarkdown
         remarkPlugins={[remarkMath, remarkGfm]}
-        rehypePlugins={[rehypeKatex]}
+        rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
         components={{
           span({ className, children, ...props }) {
             if (className && className.split(/\s+/).includes('katex-display')) {
@@ -126,14 +129,14 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
             );
           },
           td({ children, style, ...props }) {
-            const isNumericLtr = isLtrNumericOrSymbolicCell(children);
+            const forceLtr = scriptDirection === 'rtl' && isLtrNumericOrSymbolicCell(children);
             return (
               <td
-                dir={isNumericLtr ? 'ltr' : 'auto'}
+                dir={forceLtr ? 'ltr' : 'auto'}
                 style={{
                   ...style,
-                  textAlign: isNumericLtr ? 'left' : undefined,
-                  unicodeBidi: isNumericLtr ? 'isolate' : undefined,
+                  textAlign: forceLtr ? 'left' : undefined,
+                  unicodeBidi: forceLtr ? 'isolate' : undefined,
                 }}
                 {...props}
               >
@@ -142,13 +145,13 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
             );
           },
           th({ children, style, ...props }) {
-            const isNumericLtr = isLtrNumericOrSymbolicCell(children);
+            const forceLtr = scriptDirection === 'rtl' && isLtrNumericOrSymbolicCell(children);
             return (
               <th
-                dir={isNumericLtr ? 'ltr' : 'auto'}
+                dir={forceLtr ? 'ltr' : 'auto'}
                 style={{
                   ...style,
-                  textAlign: isNumericLtr ? 'left' : undefined,
+                  textAlign: forceLtr ? 'left' : undefined,
                 }}
                 {...props}
               >
@@ -179,7 +182,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           },
         }}
       >
-        {markdown}
+        {processedMarkdown}
       </ReactMarkdown>
     );
   }

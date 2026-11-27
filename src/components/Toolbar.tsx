@@ -6,21 +6,25 @@ import {
   Download,
   FileText,
   FolderOpen,
+  Globe,
   Languages,
   Printer,
   Settings,
 } from 'lucide-react';
-import type { ViewMode } from '../types';
+import { TARGET_LANGUAGES } from '../core/languages';
+import type { TargetLanguageCode, ViewMode } from '../types';
 
 interface ToolbarProps {
   documentTitle: string | null;
   currentPage: number;
   totalPages: number;
   viewMode: ViewMode;
-  cachedCount: number;
+  targetLanguage: TargetLanguageCode;
+  revealedCount: number;
   onOpenPdf: () => void;
   onPageChange: (page: number) => void;
   onViewModeChange: (mode: ViewMode) => void;
+  onTargetLanguageChange: (lang: TargetLanguageCode) => void;
   onExportHtml: () => void;
   onPrintPdf: () => void;
   onOpenSettings: () => void;
@@ -31,10 +35,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   currentPage,
   totalPages,
   viewMode,
-  cachedCount,
+  targetLanguage,
+  revealedCount,
   onOpenPdf,
   onPageChange,
   onViewModeChange,
+  onTargetLanguageChange,
   onExportHtml,
   onPrintPdf,
   onOpenSettings,
@@ -62,7 +68,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
   return (
     <header
-      className="h-12 px-3 border-b flex items-center justify-between gap-3 shrink-0 select-none"
+      className="h-12 px-3 border-b flex items-center justify-between gap-2.5 shrink-0 select-none"
       style={{
         backgroundColor: 'var(--bg-toolbar)',
         borderColor: 'var(--border-color)',
@@ -150,8 +156,34 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         </button>
       </div>
 
-      {/* Right: View Mode Segmented Toggle + Export + Settings */}
+      {/* Right: Target Language + View Mode + Export + Settings */}
       <div className="flex items-center justify-end gap-2 flex-1 shrink-0">
+        {/* Target Language Dropdown */}
+        <div className="relative flex items-center">
+          <Globe
+            className="w-3.5 h-3.5 absolute left-2 pointer-events-none"
+            style={{ color: 'var(--text-muted)' }}
+          />
+          <select
+            aria-label="Target Language"
+            value={targetLanguage}
+            onChange={(e) => onTargetLanguageChange(e.target.value as TargetLanguageCode)}
+            className="pl-7 pr-2 py-1 rounded-md border text-xs font-medium focus:outline-none focus:ring-1 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-color)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            {TARGET_LANGUAGES.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* View Mode Segmented Toggle */}
         <div
           className="inline-flex items-center p-0.5 rounded-lg border text-[11px] font-medium"
           style={{
@@ -161,11 +193,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         >
           {(
             [
-              { id: 'split', label: 'Split View', Icon: Columns2 },
-              { id: 'persian', label: 'Persian Only', Icon: Languages },
-              { id: 'original', label: 'Original Only', Icon: FileText },
+              { id: 'split', label: 'Split View', short: 'Split', Icon: Columns2 },
+              { id: 'translated', label: 'Translated Only', short: 'Translated', Icon: Languages },
+              { id: 'original', label: 'Original Only', short: 'Original', Icon: FileText },
             ] as const
-          ).map(({ id, label, Icon }) => {
+          ).map(({ id, label, short, Icon }) => {
             const active = viewMode === id;
             return (
               <button
@@ -180,8 +212,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 }}
               >
                 <Icon className="w-3 h-3" />
-                <span className="hidden xl:inline">{label}</span>
-                <span className="xl:hidden">{label.split(' ')[0]}</span>
+                <span className="hidden 2xl:inline">{label}</span>
+                <span className="2xl:hidden">{short}</span>
               </button>
             );
           })}
@@ -191,12 +223,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <div className="relative">
           <button
             type="button"
-            disabled={cachedCount === 0}
+            disabled={revealedCount === 0}
             onClick={() => setExportOpen((prev) => !prev)}
             title={
-              cachedCount === 0
+              revealedCount === 0
                 ? 'Translate at least one page before exporting'
-                : `Export ${cachedCount} translated page(s)`
+                : `Export ${revealedCount} translated page(s)`
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40"
             style={{
@@ -206,7 +238,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export</span>
-            {cachedCount > 0 && (
+            {revealedCount > 0 && (
               <span
                 className="px-1.5 py-0.2 rounded-full text-[10px] font-mono"
                 style={{
@@ -214,19 +246,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   color: 'var(--accent)',
                 }}
               >
-                {cachedCount}
+                {revealedCount}
               </span>
             )}
           </button>
 
           {exportOpen && (
             <>
+              <div className="fixed inset-0 z-20" onClick={() => setExportOpen(false)} />
               <div
-                className="fixed inset-0 z-20"
-                onClick={() => setExportOpen(false)}
-              />
-              <div
-                className="absolute right-0 mt-1.5 w-52 rounded-lg border shadow-lg py-1 z-30 text-xs"
+                className="absolute right-0 mt-1.5 w-56 rounded-lg border shadow-lg py-1 z-30 text-xs"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-color)',
@@ -244,7 +273,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   <div>
                     <div className="font-medium">Export Print-Ready HTML</div>
                     <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      Embedded KaTeX & RTL styles
+                      Embedded KaTeX & adaptive layout
                     </div>
                   </div>
                 </button>
@@ -260,7 +289,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   <div>
                     <div className="font-medium">Print / Save as PDF</div>
                     <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      System print dialog ({cachedCount} pages)
+                      System print dialog ({revealedCount} pages)
                     </div>
                   </div>
                 </button>

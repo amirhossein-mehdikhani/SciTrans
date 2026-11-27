@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { ApiKeyEntry } from '../../types';
 import {
   CascadeExhaustedError,
   getNextPacificMidnightMs,
@@ -8,6 +9,11 @@ import {
   type ModelCallRequest,
   type PagePayloadProvider,
 } from '../modelCascade';
+
+const KEYS: ApiKeyEntry[] = [
+  { id: 'key-1', label: 'Project 1', key: 'AIza-key-one', active: true },
+  { id: 'key-2', label: 'Project 2', key: 'AIza-key-two', active: true },
+];
 
 function createPayloadProvider(calls: string[]): PagePayloadProvider {
   return {
@@ -47,48 +53,19 @@ describe('MODEL_CASCADE specification', () => {
 
 describe('getNextPacificMidnightMs', () => {
   it('computes next midnight in America/Los_Angeles (PST/PDT)', () => {
-    // 2026-01-15T20:00:00Z is 2026-01-15 12:00:00 PST (-08:00)
     const noonPstUtc = Date.UTC(2026, 0, 15, 20, 0, 0);
-    const midnightMs = getNextPacificMidnightMs(noonPstUtc);
-    // Next midnight PST is 2026-01-16 00:00:00-08:00 = 2026-01-16T08:00:00Z
-    expect(midnightMs).toBe(Date.UTC(2026, 0, 16, 8, 0, 0));
+    expect(getNextPacificMidnightMs(noonPstUtc)).toBe(Date.UTC(2026, 0, 16, 8, 0, 0));
 
-    // 2026-07-15T20:00:00Z is 2026-07-15 13:00:00 PDT (-07:00)
     const afternoonPdtUtc = Date.UTC(2026, 6, 15, 20, 0, 0);
-    const midnightPdtMs = getNextPacificMidnightMs(afternoonPdtUtc);
-    // Next midnight PDT is 2026-07-16 00:00:00-07:00 = 2026-07-16T07:00:00Z
-    expect(midnightPdtMs).toBe(Date.UTC(2026, 6, 16, 7, 0, 0));
+    expect(getNextPacificMidnightMs(afternoonPdtUtc)).toBe(Date.UTC(2026, 6, 16, 7, 0, 0));
   });
 });
 
-describe('ModelCascadeManager', () => {
-  it('enforces per-model minDelayMs between consecutive requests', async () => {
-    let clock = 100_000;
-    const sleepCalls: number[] = [];
-
-    const manager = new ModelCascadeManager({
-      now: () => clock,
-      sleep: async (ms) => {
-        sleepCalls.push(ms);
-        clock += ms;
-      },
-      invoker: async (req) => `ترجمه با ${req.model.id}`,
-    });
-
-    const payloadCalls: string[] = [];
-    const provider = createPayloadProvider(payloadCalls);
-
-    await manager.translatePage({ apiKey: 'test-key', pageNumber: 1, payloadProvider: provider });
-    clock += 3_000; // Only 3s elapsed since first request; gemini-4-hydrogen requires 13000ms
-    await manager.translatePage({ apiKey: 'test-key', pageNumber: 2, payloadProvider: provider });
-
-    expect(sleepCalls).toEqual([10_000]);
-  });
-
-  it('retries once after 10s on first 429, then marks exhausted until PT midnight on second 429 and falls back', async () => {
+describe('ModelCascadeManager with multi-key pool', () => {
+  it('rotates Model #1 across all active keys before falling back to Model #2', async () => {
     let clock = Date.UTC(2026, 0, 15, 20, 0, 0);
+    const attempts: Array<{ model: string; keyId: string }> = [];
     const sleepCalls: number[] = [];
-    const attemptedModels: string[] = [];
 
     const manager = new ModelCascadeManager({
       now: () => clock,
@@ -97,40 +74,83 @@ describe('ModelCascadeManager', () => {
         clock += ms;
       },
       invoker: async (req: ModelCallRequest) => {
-        attemptedModels.push(req.model.id);
-        if (req.model.id === 'gemini-4-hydrogen') {
+        attempts.push({ model: req.model.id, keyId: req.keyId });
+        if (req.model.id === 'gemini-4-hydrogen' && req.keyId === 'key-1') {
           const err = new Error('429 RESOURCE_EXHAUSTED');
           (err as unknown as { status: number }).status = 429;
           throw err;
         }
-        return 'متن ترجمه شده';
+        return 'Translated';
       },
     });
 
-    const payloadCalls: string[] = [];
     const result = await manager.translatePage({
-      apiKey: 'test-key',
+      apiKeys: KEYS,
+      targetLanguage: 'fa',
       pageNumber: 1,
-      payloadProvider: createPayloadProvider(payloadCalls),
+      payloadProvider: createPayloadProvider([]),
     });
 
-    expect(result.modelUsed).toBe('gemini-3.8-flash');
-    // First 429 on gemini-4-hydrogen -> waited 10s -> retried gemini-4-hydrogen -> 2nd 429 -> fell back to gemini-3.8-flash
-    expect(attemptedModels).toEqual([
-      'gemini-4-hydrogen',
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
+    // Tried key-1 on gemini-4-hydrogen -> 429 -> waited 10s -> retried key-1 -> 2nd 429 -> rotated to key-2 on SAME model!
+    expect(result.modelUsed).toBe('gemini-4-hydrogen');
+    expect(result.keyLabel).toBe('Project 2');
+    expect(attempts).toEqual([
+      { model: 'gemini-4-hydrogen', keyId: 'key-1' },
+      { model: 'gemini-4-hydrogen', keyId: 'key-1' },
+      { model: 'gemini-4-hydrogen', keyId: 'key-2' },
     ]);
     expect(sleepCalls).toContain(TRANSIENT_429_RETRY_DELAY_MS);
-
-    const states = manager.getModelStates();
-    const hState = states.find((s) => s.id === 'gemini-4-hydrogen')!;
-    expect(hState.exhaustedUntil).toBe(Date.UTC(2026, 0, 16, 8, 0, 0));
   });
 
-  it('switches payload format from PDF to 150 DPI PNG when falling back to Gemma models', async () => {
+  it('tracks RPM cooldown per (apiKeyId, modelId) and prioritizes ready keys', async () => {
+    let clock = 100_000;
+    const sleepCalls: number[] = [];
+    const usedKeys: string[] = [];
+
+    const manager = new ModelCascadeManager({
+      now: () => clock,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        clock += ms;
+      },
+      invoker: async (req) => {
+        usedKeys.push(req.keyId);
+        return 'Translated';
+      },
+    });
+
+    // First call uses key-1
+    await manager.translatePage({
+      apiKeys: KEYS,
+      targetLanguage: 'en',
+      pageNumber: 1,
+      payloadProvider: createPayloadProvider([]),
+    });
+    expect(manager.getKeyStatusSummary(KEYS[0]).status).toBe('cooldown');
+    expect(manager.getKeyStatusSummary(KEYS[1]).status).toBe('ready');
+
+    // Second call 2s later picks key-2 immediately with 0ms wait instead of waiting 11s on key-1
+    clock += 2_000;
+    await manager.translatePage({
+      apiKeys: KEYS,
+      targetLanguage: 'en',
+      pageNumber: 2,
+      payloadProvider: createPayloadProvider([]),
+    });
+
+    expect(usedKeys).toEqual(['key-1', 'key-2']);
+    expect(sleepCalls).toEqual([]);
+  });
+
+  it('skips inactive keys and switches to PNG when falling back to Gemma models', async () => {
     let clock = 500_000;
-    const seenMimeTypes: Array<{ model: string; mimeType: string }> = [];
+    const payloadCalls: string[] = [];
+    const seenKeys: string[] = [];
+
+    const mixedKeys: ApiKeyEntry[] = [
+      { id: 'key-inactive', label: 'Disabled', key: 'AIza-disabled', active: false },
+      { id: 'key-active', label: 'Active', key: 'AIza-active', active: true },
+    ];
 
     const manager = new ModelCascadeManager({
       now: () => clock,
@@ -138,31 +158,32 @@ describe('ModelCascadeManager', () => {
         clock += ms;
       },
       invoker: async (req) => {
-        seenMimeTypes.push({ model: req.model.id, mimeType: req.mimeType });
+        seenKeys.push(req.keyId);
         if (!req.model.id.startsWith('gemma-')) {
           const err = new Error('429 RESOURCE_EXHAUSTED');
           (err as unknown as { status: number }).status = 429;
           throw err;
         }
-        return 'ترجمه از تصویر';
+        return 'Image translated';
       },
     });
 
-    const payloadCalls: string[] = [];
     const result = await manager.translatePage({
-      apiKey: 'test-key',
+      apiKeys: mixedKeys,
+      targetLanguage: 'de',
       pageNumber: 3,
       payloadProvider: createPayloadProvider(payloadCalls),
     });
 
     expect(result.modelUsed).toBe('gemma-4-31b-it');
+    expect(seenKeys.every((k) => k === 'key-active')).toBe(true);
     expect(payloadCalls).toEqual(['pdf', 'png']);
-    expect(seenMimeTypes.some((s) => s.model === 'gemini-4-hydrogen' && s.mimeType === 'application/pdf')).toBe(true);
-    expect(seenMimeTypes.some((s) => s.model === 'gemma-4-31b-it' && s.mimeType === 'image/png')).toBe(true);
   });
 
-  it('throws CascadeExhaustedError when all models fail', async () => {
-    let clock = 500_000;
+  it('reports exhausted status when all models for a key are exhausted until PT midnight', async () => {
+    let clock = Date.UTC(2026, 0, 15, 20, 0, 0);
+    const singleKey: ApiKeyEntry[] = [{ id: 'k1', label: 'Only', key: 'AIza-only', active: true }];
+
     const manager = new ModelCascadeManager({
       now: () => clock,
       sleep: async (ms) => {
@@ -177,10 +198,13 @@ describe('ModelCascadeManager', () => {
 
     await expect(
       manager.translatePage({
-        apiKey: 'test-key',
+        apiKeys: singleKey,
+        targetLanguage: 'fa',
         pageNumber: 1,
         payloadProvider: createPayloadProvider([]),
       })
     ).rejects.toBeInstanceOf(CascadeExhaustedError);
+
+    expect(manager.getKeyStatusSummary(singleKey[0]).status).toBe('exhausted');
   });
 });
